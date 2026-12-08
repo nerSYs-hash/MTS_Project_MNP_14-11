@@ -128,6 +128,8 @@ export async function downloadAsarFile(
 
   const candidateBases = isLocalFileProtocol
     ? [
+        'https://ais-dev-3td7hn2fivt2raepif3jcs-419495197021.us-east1.run.app',
+        'https://ais-pre-3td7hn2fivt2raepif3jcs-419495197021.us-east1.run.app',
         'https://ais-dev-ieqxiwj5sgc5fo7g7ryqkc-727120223819.us-west2.run.app',
         'https://ais-pre-ieqxiwj5sgc5fo7g7ryqkc-727120223819.us-west2.run.app',
       ]

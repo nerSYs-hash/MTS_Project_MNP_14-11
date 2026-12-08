@@ -44,6 +44,11 @@ const TRACKED_PERSONAL_STORAGE_KEYS = [
   'mts_saved_table_expanded',
   'mts_urm_dev_branch_mode',
   'mts_pearl_dock_pos_v1',
+  'mts_kb_team_layer_v1',
+  'mts_kb_personal_layer_v1',
+  'mts_mnp_competitor_panel_side_v1',
+  'mts_mnp_competitor_operators_v2',
+  'mts_mnp_competitor_ui_v2',
 ];
 
 export function savePersonalSettingsSnapshotForUser(login: string): void {

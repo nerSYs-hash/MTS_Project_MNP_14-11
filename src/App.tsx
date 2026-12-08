@@ -27,6 +27,17 @@ import {
   savePersonalSettingsSnapshotForUser,
 } from './components/SupervisorAccessModal';
 import { PostUpdateBanner } from './components/PostUpdateBanner';
+import { TmWorkspaceBackSide } from './components/TmWorkspaceBackSide';
+import {
+  MnpCompetitorsSidePanel,
+  DetachedCompetitorsHost,
+} from './components/MnpCompetitorsSidePanel';
+import {
+  CompetitorsUiState,
+  loadCompetitorsUiState,
+  saveCompetitorsUiState,
+} from './utils/competitorsStore';
+import { pullKnowledgeBaseFromNetworkFolder } from './utils/knowledgeBaseSync';
 import { CURRENT_APP_VERSION } from './utils/updateManager';
 import { loadUrmSyncConfig, pushEmployeeStatsToUrmFolder } from './utils/urmStatSync';
 import { useSystemClock } from './hooks/useSystemClock';
@@ -76,6 +87,19 @@ import {
 } from './utils/cardSharing';
 
 export default function App() {
+  const detachedWidget =
+    typeof window !== 'undefined'
+      ? new URLSearchParams(window.location.search).get('detachedWidget')
+      : null;
+
+  if (detachedWidget === 'competitors') {
+    return <DetachedCompetitorsHost />;
+  }
+
+  return <MainAppWorkspace />;
+}
+
+function MainAppWorkspace() {
   const clock = useSystemClock();
 
   // Состояние клиентов, статистики смены и настроек (с автонормализацией активных таймеров)
@@ -138,6 +162,10 @@ export default function App() {
   const [isBookWindowOpen, setIsBookWindowOpen] = useState(false);
   const [isKalkaWindowOpen, setIsKalkaWindowOpen] = useState(false);
   const [isReadyTimerWindowOpen, setIsReadyTimerWindowOpen] = useState(false);
+  const [nativeKalkaOverlayFailed, setNativeKalkaOverlayFailed] = useState(false);
+  const [nativeKalkaOverlayError, setNativeKalkaOverlayError] = useState<string | null>(null);
+  const [nativeReadyTimerOverlayFailed, setNativeReadyTimerOverlayFailed] = useState(false);
+  const [nativeReadyTimerOverlayError, setNativeReadyTimerOverlayError] = useState<string | null>(null);
   const [isSupervisorModalOpen, setIsSupervisorModalOpen] = useState(false);
   const [supervisorSession, setSupervisorSession] = useState<SupervisorAccount | null>(() =>
     loadActiveAccountSession()
@@ -266,6 +294,31 @@ export default function App() {
   });
   const [isPageFlipped, setIsPageFlipped] = useState(false);
   const [clockGlowCycle, setClockGlowCycle] = useState(0);
+  const [isCompetitorsPanelOpen, setIsCompetitorsPanelOpen] = useState(false);
+  const [competitorsUi, setCompetitorsUi] = useState<CompetitorsUiState>(() =>
+    loadCompetitorsUiState()
+  );
+  const [isCompetitorsDetached, setIsCompetitorsDetached] = useState(false);
+
+  const handleToggleCompetitorsPanelSide = () => {
+    const next: CompetitorsUiState = {
+      ...competitorsUi,
+      side: competitorsUi.side === 'right' ? 'left' : 'right',
+    };
+    setCompetitorsUi(next);
+    saveCompetitorsUiState(next);
+  };
+
+  const handleToggleCompetitorsCollapsed = () => {
+    const nextCollapsed = !competitorsUi.isCollapsed;
+    const next: CompetitorsUiState = {
+      ...competitorsUi,
+      isCollapsed: nextCollapsed,
+      selectedOperatorId: nextCollapsed ? null : competitorsUi.selectedOperatorId,
+    };
+    setCompetitorsUi(next);
+    saveCompetitorsUiState(next);
+  };
 
   const handleTogglePageFlip = () => {
     if (!isDevBranchMode) return;
@@ -275,39 +328,42 @@ export default function App() {
 
   // Отправка уведомлений передачи карточек и результатов в единый Push-контейнер
   const dispatchSharePushToast = (detail: Omit<ToastItem, 'id' | 'timestamp'>) => {
-    window.dispatchEvent(
-      new CustomEvent('mts-inapp-toast', {
-        detail: {
-          ...detail,
-          id: `share_push_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
-          timestamp: Date.now(),
-        } as ToastItem,
-      })
-    );
+    const payload: ToastItem = {
+      ...detail,
+      id: `share_push_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+      timestamp: Date.now(),
+    };
+    window.setTimeout(() => {
+      window.dispatchEvent(
+        new CustomEvent('mts-inapp-toast', {
+          detail: payload,
+        })
+      );
+    }, 0);
   };
 
   const toggleDevBranchMode = () => {
-    setIsDevBranchMode((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem('mts_urm_dev_branch_mode', String(next));
-      } catch {
-        // ignore
-      }
-      if (!next) {
-        setIsPageFlipped(false);
-        setIsBookWindowOpen(false);
-        setIsSupervisorModalOpen(false);
-      }
-      dispatchSharePushToast({
-        phone: next ? 'Режим разработки (Dev)' : 'Режим сотрудника v2.8.0',
-        badgeText: next ? 'Dev ВКЛ' : 'Dev ВЫКЛ',
-        title: next
-          ? 'Включены: Жемчужина, Статистика группы, 3D и анимации'
-          : 'Экспериментальные функции скрыты',
-        subtitle: 'Переключение по коду 79293664010',
-      });
-      return next;
+    const next = !isDevBranchMode;
+    setIsDevBranchMode(next);
+    try {
+      localStorage.setItem('mts_urm_dev_branch_mode', String(next));
+    } catch {
+      // ignore
+    }
+    if (!next) {
+      setIsPageFlipped(false);
+      setIsBookWindowOpen(false);
+      setIsSupervisorModalOpen(false);
+      setIsCompetitorsDetached(false);
+      setIsCompetitorsPanelOpen(false);
+    }
+    dispatchSharePushToast({
+      phone: next ? 'Режим разработки (Dev)' : 'Режим сотрудника v2.8.0',
+      badgeText: next ? 'Dev ВКЛ' : 'Dev ВЫКЛ',
+      title: next
+        ? 'Включены: Жемчужина, Статистика группы, 3D и анимации'
+        : 'Экспериментальные функции скрыты',
+      subtitle: 'Переключение по коду 79293664010',
     });
   };
 
@@ -319,6 +375,42 @@ export default function App() {
   useEffect(() => {
     document.title = `МТС_MNP_${CURRENT_APP_VERSION}`;
   }, []);
+
+  // Фоновая проверка обновлений скриптов ТМ и условий конкурентов MNP из сетевой папки (неразрушающее слияние)
+  useEffect(() => {
+    if (!isDevBranchMode) return;
+    let isMounted = true;
+
+    const checkKbUpdates = async () => {
+      try {
+        const res = await pullKnowledgeBaseFromNetworkFolder();
+        if (!isMounted) return;
+        if (res.ok && res.updated) {
+          dispatchSharePushToast({
+            phone: 'База скриптов ТМ и условий MNP',
+            badgeText: 'СИНХРОНИЗАЦИЯ',
+            title: res.comment
+              ? `Обновление от ${res.author || 'ВС/РГ'}: ${res.comment}`
+              : `Получено обновление базы от ${res.author || 'ВС/РГ'}`,
+            subtitle:
+              res.newConflictsCount > 0
+                ? `Найдено пересечений с вашими правками: ${res.newConflictsCount} (ваши данные сохранены)`
+                : 'Все ваши личные заметки и скриншоты сохранены',
+          });
+        }
+      } catch {
+        // ignore background network errors
+      }
+    };
+
+    const initialTimer = window.setTimeout(checkKbUpdates, 4500);
+    const intervalId = window.setInterval(checkKbUpdates, 60000);
+    return () => {
+      isMounted = false;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [isDevBranchMode]);
 
   // Автосохранение в localStorage при изменениях
   useEffect(() => {
@@ -524,15 +616,26 @@ export default function App() {
           isOpen?: boolean;
           zones: KalkaZoneItem[];
           displayMode: KalkaDisplayMode;
-        }) => Promise<unknown>;
+        }) => Promise<{ ok?: boolean } | unknown>;
       };
     }).electronAPI;
     if (api?.kalkaSyncWindows) {
-      api.kalkaSyncWindows({
-        isOpen: isKalkaWindowOpen,
-        zones: kalkaZones,
-        displayMode: kalkaDisplayMode,
-      }).catch(() => {});
+      api
+        .kalkaSyncWindows({
+          isOpen: isKalkaWindowOpen,
+          zones: kalkaZones,
+          displayMode: kalkaDisplayMode,
+        })
+        .then((res) => {
+          const obj = res && typeof res === 'object' ? (res as { ok?: boolean; error?: string }) : null;
+          const ok = Boolean(obj?.ok);
+          setNativeKalkaOverlayFailed(!ok);
+          setNativeKalkaOverlayError(ok ? null : obj?.error || 'Не удалось создать окно Кальки');
+        })
+        .catch((err) => {
+          setNativeKalkaOverlayFailed(true);
+          setNativeKalkaOverlayError(err instanceof Error ? err.message : String(err || 'IPC error'));
+        });
     }
   }, [isKalkaWindowOpen, kalkaZones, kalkaDisplayMode]);
 
@@ -628,18 +731,29 @@ export default function App() {
           isRunning: boolean;
           favorites: number[];
           scale: number;
-        }) => Promise<unknown>;
+        }) => Promise<{ ok?: boolean } | unknown>;
       };
     }).electronAPI;
     if (api?.readyTimerSyncWindow) {
-      api.readyTimerSyncWindow({
-        isOpen: isReadyTimerWindowOpen,
-        remainingSeconds: readyRemainingSeconds,
-        targetSeconds: readyTargetSeconds,
-        isRunning: isReadyTimerRunning,
-        favorites: readyFavorites,
-        scale: readyTimerScale,
-      }).catch(() => {});
+      api
+        .readyTimerSyncWindow({
+          isOpen: isReadyTimerWindowOpen,
+          remainingSeconds: readyRemainingSeconds,
+          targetSeconds: readyTargetSeconds,
+          isRunning: isReadyTimerRunning,
+          favorites: readyFavorites,
+          scale: readyTimerScale,
+        })
+        .then((res) => {
+          const obj = res && typeof res === 'object' ? (res as { ok?: boolean; error?: string }) : null;
+          const ok = Boolean(obj?.ok);
+          setNativeReadyTimerOverlayFailed(!ok);
+          setNativeReadyTimerOverlayError(ok ? null : obj?.error || 'Не удалось создать окно Таймера');
+        })
+        .catch((err) => {
+          setNativeReadyTimerOverlayFailed(true);
+          setNativeReadyTimerOverlayError(err instanceof Error ? err.message : String(err || 'IPC error'));
+        });
     }
   }, [
     isReadyTimerWindowOpen,
@@ -691,6 +805,46 @@ export default function App() {
     return () => {
       if (unsubscribe) unsubscribe();
     };
+  }, []);
+
+  // Синхронизация внешнего окна «Условия конкурентов» (в свёрнутом и развёрнутом состоянии) через Electron IPC
+  useEffect(() => {
+    const api = (window as unknown as {
+      electronAPI?: {
+        competitorsSyncWindow?: (payload: {
+          isOpen: boolean;
+          isDetached: boolean;
+        }) => Promise<unknown>;
+      };
+    }).electronAPI;
+    if (api?.competitorsSyncWindow) {
+      api
+        .competitorsSyncWindow({
+          isOpen: isDevBranchMode && isCompetitorsPanelOpen && !isPageFlipped,
+          isDetached: isCompetitorsDetached,
+        })
+        .catch(() => {});
+    }
+  }, [isDevBranchMode, isCompetitorsPanelOpen, isPageFlipped, isCompetitorsDetached]);
+
+  useEffect(() => {
+    const api = (window as unknown as {
+      electronAPI?: {
+        onCompetitorsAction?: (cb: (payload: Record<string, unknown>) => void) => () => void;
+      };
+    }).electronAPI;
+    if (!api?.onCompetitorsAction) return;
+    return api.onCompetitorsAction((payload) => {
+      const act = String(payload?.action || payload?.type || '');
+      if (act === 'reattach') {
+        setIsCompetitorsDetached(false);
+      } else if (act === 'close') {
+        setIsCompetitorsDetached(false);
+        setIsCompetitorsPanelOpen(false);
+      } else if (act === 'state-updated') {
+        setCompetitorsUi(loadCompetitorsUiState());
+      }
+    });
   }, []);
 
   // Проверка истекших таймеров каждую секунду при изменении системных часов
@@ -2694,19 +2848,19 @@ export default function App() {
       {/* Основная рабочая область оператора (в Dev-режиме поддерживает 3D-разворот на 180°) */}
       <div className={`flex-1 flex flex-col relative ${isDevBranchMode ? 'mts-3d-stage overflow-x-clip' : 'bg-[#F4F5F7]'}`}>
         <div
-          className={`flex-1 flex flex-col ${
+          className={`flex-1 ${
             isDevBranchMode
-              ? `mts-3d-rotator ${isPageFlipped ? 'mts-3d-rotator-back' : 'mts-3d-rotator-front'}`
-              : ''
+              ? `grid grid-cols-1 mts-3d-rotator ${isPageFlipped ? 'mts-3d-rotator-back' : 'mts-3d-rotator-front'}`
+              : 'flex flex-col'
           }`}
         >
           <div
             aria-hidden={isDevBranchMode && (isPageFlipped || isBookWindowOpen)}
             className={`flex-1 flex flex-col bg-[#F4F5F7] ${
-              isDevBranchMode ? 'mts-3d-face-front' : ''
+              isDevBranchMode ? 'col-start-1 row-start-1 mts-3d-face-front' : ''
             } ${
               isDevBranchMode && (isPageFlipped || isBookWindowOpen)
-                ? 'pointer-events-none select-none overflow-hidden'
+                ? 'pointer-events-none select-none max-h-[calc(100vh-4.5rem)] overflow-hidden'
                 : ''
             }`}
           >
@@ -2899,8 +3053,18 @@ export default function App() {
           {isDevBranchMode && (
             <div
               aria-hidden={!isPageFlipped}
-              className="absolute inset-0 bg-[#F4F5F7] mts-3d-face-back pointer-events-none select-none"
-            />
+              className={`col-start-1 row-start-1 bg-[#F4F5F7] mts-3d-face-back flex flex-col ${
+                isPageFlipped
+                  ? 'pointer-events-auto select-auto min-h-[calc(100vh-4.5rem)]'
+                  : 'pointer-events-none select-none max-h-[calc(100vh-4.5rem)] overflow-hidden'
+              }`}
+            >
+              <TmWorkspaceBackSide
+                isFlippedActive={isPageFlipped}
+                onFlipBackToMnp={handleTogglePageFlip}
+                activeAccount={supervisorSession}
+              />
+            </div>
           )}
         </div>
       </div>
@@ -2948,6 +3112,8 @@ export default function App() {
         displayMode={kalkaDisplayMode}
         onChangeDisplayMode={setKalkaDisplayMode}
         onTriggerAction={handleKalkaTriggerAction}
+        forceFallbackInDom={nativeKalkaOverlayFailed}
+        nativeError={nativeKalkaOverlayError}
       />
 
       {/* Модальное окно Таймера Ready (3-я капля Жемчужины) */}
@@ -2965,6 +3131,8 @@ export default function App() {
         onReset={handleResetReadyTimer}
         onAddFavorite={handleAddReadyFavorite}
         onRemoveFavorite={handleRemoveReadyFavorite}
+        forceFallbackInDom={nativeReadyTimerOverlayFailed}
+        nativeError={nativeReadyTimerOverlayError}
       />
 
       {/* Жемчужина с каплями (1-я капля со статистикой скрыта в обычной версии, активна только в Dev-ветке) */}
@@ -2985,6 +3153,9 @@ export default function App() {
             onOpenBook={isDevBranchMode ? () => setIsBookWindowOpen((prev) => !prev) : undefined}
             onOpenKalka={() => setIsKalkaWindowOpen((prev) => !prev)}
             onOpenReadyTimer={() => setIsReadyTimerWindowOpen((prev) => !prev)}
+            onOpenCompetitors={
+              isDevBranchMode ? () => setIsCompetitorsPanelOpen((prev) => !prev) : undefined
+            }
             animationMode={settings.pearlAnimationMode || 'auto'}
           />
         </div>
@@ -3025,6 +3196,20 @@ export default function App() {
             stats={stats}
             onDeleteRecord={handleDeleteShiftHistoryRecord}
             onReturnSharedLeadToQueue={handleReturnSentLeadToOwnQueue}
+          />
+
+          <MnpCompetitorsSidePanel
+            isOpen={isCompetitorsPanelOpen && !isPageFlipped}
+            onClose={() => {
+              setIsCompetitorsDetached(false);
+              setIsCompetitorsPanelOpen(false);
+            }}
+            side={competitorsUi.side}
+            onToggleSide={handleToggleCompetitorsPanelSide}
+            isCollapsed={competitorsUi.isCollapsed}
+            onToggleCollapsed={handleToggleCompetitorsCollapsed}
+            isDetached={isCompetitorsDetached}
+            onChangeDetached={setIsCompetitorsDetached}
           />
         </>
       )}

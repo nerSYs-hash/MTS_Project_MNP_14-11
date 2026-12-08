@@ -48,11 +48,38 @@ contextBridge.exposeInMainWorld('electronAPI', {
     ipcRenderer.send('ready-timer-overlay-action', payload);
   },
 
+  // Выносное окно «Условия конкурентов» за пределами главного окна
+  competitorsSyncWindow: (payload) =>
+    ipcRenderer.invoke('competitors-sync-window', payload),
+  onCompetitorsAction: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('competitors-action-from-overlay', handler);
+    return () => ipcRenderer.removeListener('competitors-action-from-overlay', handler);
+  },
+  competitorsSendAction: (payload) => {
+    ipcRenderer.send('competitors-overlay-action', payload);
+  },
+
   // Получение живого состояния внутри выносных окон без перезагрузки
   onOverlayStatePush: (callback) => {
     const handler = (_event, data) => callback(data);
     ipcRenderer.on('overlay-state-push', handler);
     return () => ipcRenderer.removeListener('overlay-state-push', handler);
   },
-});
 
+  // Запрос актуального состояния сразу после загрузки выносного окна
+  overlayRequestState: (payload) => {
+    ipcRenderer.send('overlay-request-state', payload);
+  },
+
+  // Нативное перетаскивание выносных окон поверх всех мониторов Windows без сбоев -webkit-app-region
+  overlayDragStart: (payload) => {
+    ipcRenderer.send('overlay-drag-start', payload);
+  },
+  overlayDragMove: (payload) => {
+    ipcRenderer.send('overlay-drag-move', payload);
+  },
+  overlayDragEnd: (payload) => {
+    ipcRenderer.send('overlay-drag-end', payload);
+  },
+});

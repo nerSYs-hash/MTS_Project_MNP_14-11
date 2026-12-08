@@ -132,6 +132,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [isDownloadingAsar, setIsDownloadingAsar] = useState(false);
   const [isDownloadingAppAsar, setIsDownloadingAppAsar] = useState(false);
+  const [shellInfo, setShellInfo] = useState<{
+    execPath?: string;
+    resourcesPath?: string;
+    appAsarPath?: string;
+    hasExternalOverlays?: boolean;
+    buildTag?: string;
+  } | null>(null);
 
   // Синхронизация полей настроек при открытии модального окна
   useEffect(() => {
@@ -152,6 +159,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setPearlAnimationMode(settings.pearlAnimationMode || 'auto');
       if (typeof window !== 'undefined' && 'Notification' in window) {
         setNotificationsGranted(Notification.permission === 'granted');
+      }
+      const api = (window as unknown as {
+        electronAPI?: { getShellInfo?: () => Promise<Record<string, unknown>> };
+      }).electronAPI;
+      if (api?.getShellInfo) {
+        api
+          .getShellInfo()
+          .then((info) => {
+            if (info && typeof info === 'object') {
+              setShellInfo(info as typeof shellInfo);
+            }
+          })
+          .catch(() => {});
       }
     }
   }, [isOpen, settings]);
@@ -1098,11 +1118,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="my-3 space-y-2">
                   {typeof window !== 'undefined' &&
                     Boolean((window as unknown as { electronAPI?: { isElectron?: boolean } }).electronAPI?.isElectron) &&
-                    !Boolean((window as unknown as { electronAPI?: { hasExternalOverlays?: boolean } }).electronAPI?.hasExternalOverlays) && (
-                      <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-snug">
-                        <strong className="font-bold">Требуется разовая замена app.asar:</strong> ваша текущая оболочка <code>.exe</code> (старая сборка) ещё не читает <code>update.asar</code> и не выносит окна наружу. Скачайте <strong>app.asar</strong> ниже и замените файл <code>resources\app.asar</code>.
+                    (!Boolean((window as unknown as { electronAPI?: { hasExternalOverlays?: boolean } }).electronAPI?.hasExternalOverlays) ? (
+                      <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-snug space-y-1">
+                        <div>
+                          <strong className="font-bold">Запущена старая оболочка .exe:</strong> этот запуск использует старое ядро без выносных окон. Запустите <code>.exe</code> из папки, где вы заменили <code>resources\app.asar</code>.
+                        </div>
+                        <div className="text-[10px] font-mono text-amber-800/90 break-all">
+                          Текущий путь: {decodeURIComponent(window.location.href)}
+                        </div>
                       </div>
-                    )}
+                    ) : (
+                      <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 leading-snug space-y-0.5">
+                        <div className="font-bold">Ядро выносных окон активно ({shellInfo?.buildTag || '2.9.0'})</div>
+                        {shellInfo?.appAsarPath && (
+                          <div className="text-[10px] text-emerald-800/90 break-all font-mono">
+                            {shellInfo.appAsarPath}
+                          </div>
+                        )}
+                      </div>
+                    ))}
 
                   <button
                     type="button"

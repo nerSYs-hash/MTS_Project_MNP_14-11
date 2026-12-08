@@ -1,8 +1,14 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Plus, Minus, Trash2, ChevronDown, Check, ExternalLink } from 'lucide-react';
+import { X, Plus, Minus, Trash2, ChevronDown, Check, ExternalLink, Minimize2 } from 'lucide-react';
 import { KalkaZoneItem, KalkaTargetAction, KalkaDisplayMode } from '../types';
 import { downloadAsarFile } from '../utils/updateManager';
+import {
+  acquireDetachedWidgetSlot,
+  releaseDetachedWidgetSlot,
+  resizeSharedPipToFit,
+  DetachedSlotHandle,
+} from '../utils/detachedWindow';
 
 interface KalkaModalProps {
   isOpen: boolean;
@@ -12,11 +18,8 @@ interface KalkaModalProps {
   displayMode: KalkaDisplayMode;
   onChangeDisplayMode: (mode: KalkaDisplayMode) => void;
   onTriggerAction: (target: KalkaTargetAction, zoneId: string) => void;
-}
-
-interface DocumentPictureInPictureApi {
-  requestWindow: (options?: { width?: number; height?: number }) => Promise<Window>;
-  window?: Window | null;
+  forceFallbackInDom?: boolean;
+  nativeError?: string | null;
 }
 
 const KALKA_TARGET_OPTIONS: { value: KalkaTargetAction; label: string }[] = [
@@ -34,24 +37,25 @@ const KalkaTargetSelect: React.FC<{
 
   useEffect(() => {
     if (!isOpen) return;
+    const ownerDoc = containerRef.current?.ownerDocument || document;
     const handleOutside = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setIsOpen(false);
       }
     };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
+    ownerDoc.addEventListener('mousedown', handleOutside);
+    return () => ownerDoc.removeEventListener('mousedown', handleOutside);
   }, [isOpen]);
 
   const activeOpt =
     KALKA_TARGET_OPTIONS.find((o) => o.value === value) || KALKA_TARGET_OPTIONS[0];
 
   return (
-    <div ref={containerRef} className="relative flex-1 min-w-[135px] font-mts-compact">
+    <div ref={containerRef} className="relative flex-1 min-w-[120px] font-mts-compact">
       <button
         type="button"
         onClick={() => setIsOpen((prev) => !prev)}
-        className={`w-full h-8 px-3 rounded-xl bg-white hover:bg-[#F2F3F7] border text-xs font-semibold text-[#1D2023] flex items-center justify-between gap-2 transition-all cursor-pointer focus:outline-none ${
+        className={`w-full h-8 px-2.5 rounded-xl bg-white hover:bg-[#F2F3F7] border text-xs font-semibold text-[#1D2023] flex items-center justify-between gap-2 transition-all cursor-pointer focus:outline-none ${
           isOpen
             ? 'border-[#0077FF] ring-1 ring-[#0077FF]/30 bg-white'
             : 'border-[#D5D8DD] focus:border-[#0077FF] focus:ring-1 focus:ring-[#0077FF]/30'
@@ -115,13 +119,18 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
   displayMode,
   onChangeDisplayMode,
   onTriggerAction,
+  forceFallbackInDom = false,
+  nativeError = null,
 }) => {
   const [windowPos, setWindowPos] = useState<{ x: number; y: number }>(() => ({
     x: typeof window !== 'undefined' ? Math.max(20, window.innerWidth - 380) : 480,
     y: 96,
   }));
   const [stampedZoneId, setStampedZoneId] = useState<string | null>(null);
-  const [pipWin, setPipWin] = useState<Window | null>(null);
+  const [detachedSlot, setDetachedSlot] = useState<DetachedSlotHandle | null>(null);
+  const [detachBlockedHint, setDetachBlockedHint] = useState(false);
+  const [asarDownloadMsg, setAsarDownloadMsg] = useState<string | null>(null);
+  const [isDownloadingAsar, setIsDownloadingAsar] = useState(false);
 
   const dragWindowRef = useRef<{
     active: boolean;
@@ -139,19 +148,47 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
   // В настольной версии Electron с поддержкой выносных окон (hasExternalOverlays)
   // и само окно «Калька», и прозрачные квадраты создаются как отдельные окна Windows за пределами приложения
   const hasNativeElectronOverlay =
+    !forceFallbackInDom &&
     typeof window !== 'undefined' &&
-    Boolean((window as unknown as { electronAPI?: { hasExternalOverlays?: boolean } }).electronAPI?.hasExternalOverlays);
+    Boolean(
+      (window as unknown as { electronAPI?: { hasExternalOverlays?: boolean } }).electronAPI
+        ?.hasExternalOverlays
+    );
+
+  // Освобождение слота внешнего окна при закрытии Кальки или размонтировании
+  useEffect(() => {
+    if (!isOpen && detachedSlot) {
+      releaseDetachedWidgetSlot('kalka');
+      setDetachedSlot(null);
+    }
+  }, [isOpen, detachedSlot]);
 
   useEffect(() => {
-    if (!isOpen && pipWin) {
-      try {
-        pipWin.close();
-      } catch {
-        // ignore
+    return () => {
+      releaseDetachedWidgetSlot('kalka');
+    };
+  }, []);
+
+  // Подстраховка на случай закрытия PiP-окна пользователем
+  useEffect(() => {
+    if (!detachedSlot) return;
+    const pollId = window.setInterval(() => {
+      if (detachedSlot.win.closed) {
+        releaseDetachedWidgetSlot('kalka');
+        setDetachedSlot(null);
       }
-      setPipWin(null);
-    }
-  }, [isOpen, pipWin]);
+    }, 600);
+    return () => window.clearInterval(pollId);
+  }, [detachedSlot]);
+
+  // Автоматическая подгонка размера общего компактного окна поверх всех программ
+  useEffect(() => {
+    if (!detachedSlot || detachedSlot.win.closed) return;
+    const raf = requestAnimationFrame(() => {
+      resizeSharedPipToFit();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [detachedSlot, zones.length]);
 
   const zonesRef = useRef(zones);
   zonesRef.current = zones;
@@ -165,7 +202,6 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
     if (hasNativeElectronOverlay || displayMode !== 'transparent') return;
     const handleGlobalPointerDown = (ev: PointerEvent) => {
       if (ev.button !== 0) return;
-      // Не срабатываем, если клик пришелся по самому окну управления Калькой
       if (controlCardRef.current && controlCardRef.current.contains(ev.target as Node)) {
         return;
       }
@@ -192,61 +228,43 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
 
   if (hasNativeElectronOverlay) return null;
 
-  const canUseDocumentPip =
-    !isElectronShell &&
-    typeof window !== 'undefined' &&
-    'documentPictureInPicture' in window;
+  const isDetached = Boolean(detachedSlot && !detachedSlot.win.closed);
 
-  const handleOpenExternalPip = async () => {
-    if (!canUseDocumentPip) return;
-    if (pipWin && !pipWin.closed) {
-      pipWin.focus();
+  const handleOpenExternalWindow = async () => {
+    if (detachedSlot && !detachedSlot.win.closed) {
+      try {
+        detachedSlot.win.focus();
+      } catch {
+        // ignore
+      }
       return;
     }
-    try {
-      const api = (window as unknown as { documentPictureInPicture: DocumentPictureInPictureApi })
-        .documentPictureInPicture;
-      const extWin = await api.requestWindow({
-        width: 356,
-        height: 410,
-      });
+    setDetachBlockedHint(false);
+    const estHeight = Math.min(540, 250 + zones.length * 48);
+    const slot = await acquireDetachedWidgetSlot({
+      slotId: 'kalka',
+      initialWidth: 364,
+      initialHeight: estHeight,
+      onClosed: () => {
+        setDetachedSlot(null);
+      },
+    });
 
-      Array.from(document.styleSheets).forEach((sheet) => {
-        try {
-          if (sheet.href) {
-            const link = extWin.document.createElement('link');
-            link.rel = 'stylesheet';
-            link.href = sheet.href;
-            extWin.document.head.appendChild(link);
-          } else if (sheet.cssRules) {
-            const style = extWin.document.createElement('style');
-            Array.from(sheet.cssRules).forEach((rule) => {
-              style.appendChild(extWin.document.createTextNode(rule.cssText));
-            });
-            extWin.document.head.appendChild(style);
-          }
-        } catch {
-          // ignore
-        }
-      });
-
-      extWin.document.title = 'Калька';
-      extWin.document.body.style.margin = '0';
-      extWin.document.body.style.padding = '6px';
-      extWin.document.body.style.background = '#F4F5F7';
-
-      extWin.addEventListener('pagehide', () => {
-        setPipWin(null);
-      });
-
-      setPipWin(extWin);
-    } catch {
-      // ignore
+    if (slot) {
+      setDetachedSlot(slot);
+    } else {
+      setDetachBlockedHint(true);
+      window.setTimeout(() => setDetachBlockedHint(false), 6000);
     }
   };
 
+  const handleReattachToMain = () => {
+    releaseDetachedWidgetSlot('kalka');
+    setDetachedSlot(null);
+  };
+
   const handleWindowDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (pipWin) return;
+    if (isDetached) return;
     if ((e.target as HTMLElement).closest('button, input')) return;
     e.preventDefault();
     dragWindowRef.current = {
@@ -306,7 +324,7 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
 
   const handleStartZoneMove = (zone: KalkaZoneItem, e: React.PointerEvent<HTMLDivElement>) => {
     if (displayMode !== 'setup') return;
-    if ((e.target as HTMLElement).closest('[data-kalka-resize="true"]')) return;
+    if ((e.target as HTMLElement).closest('[data-kalka-resize="true"], button')) return;
     e.preventDefault();
     e.stopPropagation();
     const startX = e.clientX;
@@ -374,41 +392,51 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
   const controlWindowNode = isOpen ? (
     <div
       ref={controlCardRef}
-      style={pipWin ? undefined : { left: `${windowPos.x}px`, top: `${windowPos.y}px` }}
+      style={isDetached ? undefined : { left: `${windowPos.x}px`, top: `${windowPos.y}px` }}
       className={`${
-        pipWin ? 'w-full' : 'fixed z-50 w-[336px]'
+        isDetached ? 'w-[342px]' : 'fixed z-50 w-[342px]'
       } bg-white rounded-3xl border border-[#EBECEF] shadow-2xl overflow-visible font-mts-compact animate-in fade-in zoom-in-95 duration-150`}
       role="dialog"
       aria-label="Калька"
     >
-      {/* Шапка окна (строго без декоративных иконок) */}
+      {/* Шапка окна */}
       <div
         onPointerDown={handleWindowDragStart}
         className={`px-4 py-3 border-b border-[#EBECEF] flex items-center justify-between ${
-          pipWin ? '' : 'cursor-move'
+          isDetached ? '' : 'cursor-move'
         } select-none`}
       >
         <h3 className="text-base font-bold text-[#1D2023] font-mts-extended tracking-tight">
           Калька
         </h3>
         <div className="flex items-center gap-1.5">
-          {canUseDocumentPip && !pipWin && (
+          {!isDetached ? (
             <button
               type="button"
-              onClick={handleOpenExternalPip}
-              title="Вынести окно за пределы программы"
-              aria-label="Вынести за окно"
+              onClick={handleOpenExternalWindow}
+              title="Вынести окно Кальки за пределы программы"
+              aria-label="Отдельное окно"
               className="h-8 px-2.5 rounded-full bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[#1D2023] text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
             >
               <ExternalLink className="w-3.5 h-3.5 stroke-[2]" />
+              <span>За окно</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleReattachToMain}
+              title="Вернуть окно Кальки внутрь программы"
+              aria-label="Вернуть в программу"
+              className="h-8 px-2.5 rounded-full bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[#1D2023] text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
+            >
+              <Minimize2 className="w-3.5 h-3.5 stroke-[2]" />
             </button>
           )}
           <button
             type="button"
             onClick={() => {
-              if (pipWin && !pipWin.closed) {
-                pipWin.close();
-              }
+              releaseDetachedWidgetSlot('kalka');
+              setDetachedSlot(null);
               onClose();
             }}
             aria-label="Закрыть"
@@ -420,6 +448,29 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
       </div>
 
       <div className="p-4 space-y-3.5">
+        {(detachBlockedHint || nativeError) && (
+          <div className="px-2.5 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-snug space-y-1">
+            {nativeError ? (
+              <div>
+                Ошибка внешнего окна: <strong>{nativeError}</strong>
+              </div>
+            ) : isElectronShell ? (
+              <>
+                <div>
+                  Сейчас запущен <strong>старый .exe</strong> (из другой папки или портативный). Запустите <code>.exe</code> прямо из той папки, где вы заменили <code>resources\app.asar</code>.
+                </div>
+                <div className="text-[10px] font-mono text-amber-800/90 break-all">
+                  Запущено из: {decodeURIComponent(window.location.href)}
+                </div>
+              </>
+            ) : (
+              <div>
+                Для отдельного виджета без рамки браузера используйте Chrome/Edge с поддержкой Picture-in-Picture либо ПК-версию (<code>.exe</code>).
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Переключатель режима кальки */}
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-semibold text-[#626C77]">Режим</span>
@@ -465,7 +516,7 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
               max={12}
               value={zones.length}
               onChange={(e) => handleSetCount(Number(e.target.value) || 0)}
-              className="w-12 h-8 px-2 rounded-xl bg-white border border-[#D5D8DD] text-center text-xs font-bold text-[#1D2023] tabular-nums focus:outline-none focus:border-[#0077FF] focus:ring-1 focus:ring-[#0077FF]/30 transition-all"
+              className="w-12 h-8 px-0 rounded-xl bg-white border border-[#D5D8DD] text-center text-xs font-bold text-[#1D2023] tabular-nums focus:outline-none focus:border-[#0077FF] focus:ring-1 focus:ring-[#0077FF]/30 transition-all [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
             />
             <button
               type="button"
@@ -498,35 +549,52 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
                 type="button"
                 onClick={() => handleRemoveZone(zone.id)}
                 aria-label="Удалить"
-                className="w-8 h-8 rounded-lg text-slate-400 hover:text-[#FF0032] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                className="w-7 h-7 rounded-lg text-slate-400 hover:text-[#FF0032] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors cursor-pointer shrink-0"
               >
-                <Trash2 className="w-4 h-4 stroke-[1.75]" />
+                <Trash2 className="w-3.5 h-3.5 stroke-[1.75]" />
               </button>
             </div>
           ))}
         </div>
 
-        {/* Кнопка добавления кальки по стандарту МТС (чистый синий текст без рамок) */}
-        <div className="pt-0.5 flex items-center justify-between gap-2">
-          <button
-            type="button"
-            onClick={handleAddZone}
-            className="text-xs font-bold text-[#0077FF] hover:text-[#0055CC] transition-colors cursor-pointer"
-          >
-            + Добавить кальку
-          </button>
-
-          {isElectronShell && (
+        {/* Кнопка добавления кальки */}
+        <div className="pt-0.5 space-y-1">
+          <div className="flex items-center justify-between gap-2">
             <button
               type="button"
-              onClick={() => {
-                downloadAsarFile('app.asar').catch(() => {});
-              }}
-              title="Для выноса за пределы окна замените app.asar в папке resources и перезапустите .exe"
-              className="text-[11px] font-bold text-[#626C77] hover:text-[#1D2023] transition-colors cursor-pointer"
+              onClick={handleAddZone}
+              className="text-xs font-bold text-[#0077FF] hover:text-[#0055CC] transition-colors cursor-pointer"
             >
-              Обновить app.asar
+              + Добавить кальку
             </button>
+
+            {isElectronShell && (
+              <button
+                type="button"
+                disabled={isDownloadingAsar}
+                onClick={async () => {
+                  setIsDownloadingAsar(true);
+                  setAsarDownloadMsg(null);
+                  try {
+                    await downloadAsarFile('app.asar');
+                    setAsarDownloadMsg('Скачан app.asar — закройте .exe и замените resources\\app.asar');
+                  } catch {
+                    setAsarDownloadMsg('Скачайте app.asar из веб-версии в браузере (Настройки → Обновления)');
+                  } finally {
+                    setIsDownloadingAsar(false);
+                  }
+                }}
+                title="Для нативного прозрачного выноса замените app.asar в папке resources и перезапустите .exe"
+                className="text-[11px] font-bold text-[#626C77] hover:text-[#1D2023] transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {isDownloadingAsar ? 'Загрузка...' : 'Обновить app.asar'}
+              </button>
+            )}
+          </div>
+          {asarDownloadMsg && (
+            <div className="text-[10.5px] text-[#626C77] leading-snug">
+              {asarDownloadMsg}
+            </div>
           )}
         </div>
       </div>
@@ -535,7 +603,7 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
 
   return (
     <>
-      {/* Экранные квадраты кальки (в браузерном превью; в Electron с app.asar открываются как отдельные окна Windows за пределами программы) */}
+      {/* Экранные квадраты кальки (в браузере — внутри окна; в Electron с app.asar — нативные безрамочные окна Windows) */}
       {displayMode !== 'off' &&
         zones.map((zone, idx) => {
           const targetLabel =
@@ -574,16 +642,6 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
                       {idx + 1} • {targetLabel}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleKalkaClick(zone);
-                    }}
-                    className="mt-1 px-2 py-0.5 rounded-md bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[10px] font-bold text-[#1D2023] transition-colors cursor-pointer"
-                  >
-                    Тест
-                  </button>
                   <span
                     data-kalka-resize="true"
                     onPointerDown={(e) => handleStartZoneResize(zone, e)}
@@ -595,8 +653,8 @@ export const KalkaModal: React.FC<KalkaModalProps> = ({
           );
         })}
 
-      {pipWin && !pipWin.closed && controlWindowNode
-        ? createPortal(controlWindowNode, pipWin.document.body)
+      {isDetached && detachedSlot && controlWindowNode
+        ? createPortal(controlWindowNode, detachedSlot.container)
         : controlWindowNode}
     </>
   );

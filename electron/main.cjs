@@ -72,16 +72,19 @@ function resolveStartupIndexHtml() {
     const searchDirs = [...new Set(rawDirs)];
 
     for (const dir of searchDirs) {
+      const isResourcesDir = path.basename(dir).toLowerCase() === 'resources';
       let candidateUpdatePath = path.join(dir, 'update.asar');
       if (!origFs.existsSync(candidateUpdatePath)) {
         try {
           const filesInDir = origFs.readdirSync(dir);
-          // Поддерживаем update.asar, 2.9.0.asar, переименованные браузером update (1).asar и опечатку update.assar
+          // Поддерживаем update.asar, 2.9.0.asar, переименованные браузером update (1).asar, опечатку update.assar,
+          // а также app.asar если пользователь положил его рядом с .exe (но НЕ сам resources/app.asar!)
           const matchedAsar = filesInDir
             .filter(
               (f) =>
                 /^update.*\.ass?ar$/i.test(f) ||
-                /^\d+\.\d+\.\d+.*\.ass?ar$/i.test(f)
+                /^\d+\.\d+\.\d+.*\.ass?ar$/i.test(f) ||
+                (!isResourcesDir && /^app(\s*\(\d+\))?\.ass?ar$/i.test(f))
             )
             .sort((a, b) => {
               try {
@@ -233,13 +236,7 @@ function createWindow() {
     }
   }
 
-  let preloadPath = path.join(__dirname, 'preload.cjs');
-  if (activeUpdateAsar) {
-    const candidatePreload = path.join(activeUpdateAsar, 'electron', 'preload.cjs');
-    if (fs.existsSync(candidatePreload)) {
-      preloadPath = candidatePreload;
-    }
-  }
+  const preloadPath = getOverlayPreloadPath();
 
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -258,9 +255,28 @@ function createWindow() {
     autoHideMenuBar: true,
   });
 
-  // Открывать только реальные внешние ссылки в стандартном браузере (исключая about:blank от PiP/внутренних окон)
+  // Внешние http/https ссылки открываем в браузере, а внутренние about:blank окна виджетов — без рамки поверх всех окон
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url && !url.startsWith('about:') && !url.startsWith('javascript:')) {
+    if (!url || url === 'about:blank') {
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          frame: false,
+          thickFrame: false,
+          transparent: true,
+          backgroundColor: '#00000000',
+          autoHideMenuBar: true,
+          alwaysOnTop: true,
+          skipTaskbar: true,
+          hasShadow: false,
+          webPreferences: {
+            nodeIntegration: false,
+            contextIsolation: true,
+          },
+        },
+      };
+    }
+    if (!url.startsWith('about:') && !url.startsWith('javascript:')) {
       shell.openExternal(url).catch(() => {});
     }
     return { action: 'deny' };
@@ -393,6 +409,12 @@ let readyTimerWin = null;
 let readyTimerLoaded = false;
 let latestReadyTimerPayload = null;
 
+let competitorsWin = null;
+let competitorsLoaded = false;
+let lastCompetitorsPos = null;
+let competitorsClosingProgrammatically = false;
+let latestCompetitorsPayload = { isOpen: false, isDetached: false };
+
 // Глобальный слушатель кликов мыши Windows (user32.dll GetAsyncKeyState),
 // позволяющий окнам Кальки в режиме «Прозрачный» иметь setIgnoreMouseEvents(true)
 // и 100% нативно прожимать любую кнопку под калькой (как в чужих программах, так и в нашей)
@@ -438,8 +460,12 @@ function handleGlobalLeftMouseDown() {
   if (kalkaOverlayWindows.size === 0) return;
   try {
     const pt = screen.getCursorScreenPoint();
-    // Не срабатываем, если клик пришелся по окну управления Калькой или окну Таймера Ready
-    if (isPointInsideWin(kalkaControlWin, pt) || isPointInsideWin(readyTimerWin, pt)) {
+    // Не срабатываем, если клик пришелся по окну управления Калькой, Таймера Ready или Условий конкурентов
+    if (
+      isPointInsideWin(kalkaControlWin, pt) ||
+      isPointInsideWin(readyTimerWin, pt) ||
+      isPointInsideWin(competitorsWin, pt)
+    ) {
       return;
     }
     for (const [zoneId, entry] of kalkaOverlayWindows.entries()) {
@@ -532,7 +558,45 @@ function ensureWin32MouseHook() {
   }
 }
 
+let cachedOverlayRuntimeDir = null;
+let cachedDiskPreloadPath = null;
+let lastKalkaControlPos = null;
+let lastReadyTimerPos = null;
+let activeOverlayDrag = null; // { win, kind, zoneId, startCursor, startBounds }
+
+function ensureOverlayRuntimeDir() {
+  if (cachedOverlayRuntimeDir && origFs.existsSync(cachedOverlayRuntimeDir)) {
+    return cachedOverlayRuntimeDir;
+  }
+  const baseDir = (() => {
+    try {
+      return app.getPath('userData');
+    } catch {
+      return os.tmpdir();
+    }
+  })();
+  const dir = path.join(baseDir, 'mts_overlays');
+  try {
+    if (!origFs.existsSync(dir)) {
+      origFs.mkdirSync(dir, { recursive: true });
+    }
+    cachedOverlayRuntimeDir = dir;
+  } catch {
+    const fallback = path.join(os.tmpdir(), 'mts_mnp_overlays');
+    try {
+      if (!origFs.existsSync(fallback)) {
+        origFs.mkdirSync(fallback, { recursive: true });
+      }
+      cachedOverlayRuntimeDir = fallback;
+    } catch {
+      cachedOverlayRuntimeDir = baseDir;
+    }
+  }
+  return cachedOverlayRuntimeDir;
+}
+
 function getOverlayPreloadPath() {
+  // Загружаем preload.cjs напрямую из активного .asar (без записи .cjs в %APPDATA%, которую часто блокируют корпоративные политики/AppLocker)
   try {
     if (startupResolution.activeUpdateAsar) {
       const candidate = path.join(startupResolution.activeUpdateAsar, 'electron', 'preload.cjs');
@@ -546,8 +610,79 @@ function getOverlayPreloadPath() {
   return path.join(__dirname, 'preload.cjs');
 }
 
+function writeOverlayHtmlFile(fileName, htmlContent) {
+  const dir = ensureOverlayRuntimeDir();
+  const fullPath = path.join(dir, fileName);
+  origFs.writeFileSync(fullPath, htmlContent, 'utf-8');
+  return fullPath;
+}
+
+function loadOverlayWindowContent(win, fileName, htmlContent, query) {
+  const fallbackToDataUrl = () => {
+    if (!win || win.isDestroyed()) return;
+    try {
+      const dataUrl = 'data:text/html;charset=utf-8,' + encodeURIComponent(htmlContent);
+      win.loadURL(dataUrl).catch(() => {});
+    } catch {
+      // ignore
+    }
+  };
+  try {
+    const htmlPath = writeOverlayHtmlFile(fileName, htmlContent);
+    const p = query ? win.loadFile(htmlPath, { query }) : win.loadFile(htmlPath);
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => fallbackToDataUrl());
+    }
+  } catch {
+    fallbackToDataUrl();
+  }
+}
+
+function configureFramelessOverlayWindow(win) {
+  try { win.setMenu(null); } catch {}
+  try { win.setMenuBarVisibility(false); } catch {}
+  try { win.setAlwaysOnTop(true, 'screen-saver'); } catch {
+    try { win.setAlwaysOnTop(true); } catch {}
+  }
+  try { win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true }); } catch {}
+}
+
+function clampPositionToDisplays(x, y, width, height) {
+  try {
+    const displays = screen.getAllDisplays();
+    const cx = x + Math.round(width / 2);
+    const cy = y + Math.round(height / 2);
+    const insideAny = displays.some((d) => {
+      const wa = d.workArea;
+      return cx >= wa.x - 40 && cx <= wa.x + wa.width + 40 && cy >= wa.y - 20 && cy <= wa.y + wa.height + 40;
+    });
+    if (insideAny) {
+      return { x: Math.round(x), y: Math.round(y) };
+    }
+    const primary = screen.getPrimaryDisplay().workArea;
+    return {
+      x: Math.round(Math.max(primary.x + 12, Math.min(primary.x + primary.width - width - 12, x))),
+      y: Math.round(Math.max(primary.y + 12, Math.min(primary.y + primary.height - height - 12, y))),
+    };
+  } catch {
+    return { x: Math.round(x), y: Math.round(y) };
+  }
+}
+
+function resolveOverlayWindowByTarget(kind, zoneId) {
+  if (kind === 'ready-timer') return readyTimerWin;
+  if (kind === 'competitors') return competitorsWin;
+  if (kind === 'kalka-control') return kalkaControlWin;
+  if (kind === 'kalka-zone' && zoneId) {
+    const entry = kalkaOverlayWindows.get(zoneId);
+    return entry ? entry.win : null;
+  }
+  return null;
+}
+
 function closeAllExternalOverlayWindows() {
   stopWin32MouseHook();
+  activeOverlayDrag = null;
   for (const entry of kalkaOverlayWindows.values()) {
     if (entry.win && !entry.win.isDestroyed()) {
       entry.win.close();
@@ -564,6 +699,12 @@ function closeAllExternalOverlayWindows() {
   }
   readyTimerWin = null;
   readyTimerLoaded = false;
+  if (competitorsWin && !competitorsWin.isDestroyed()) {
+    competitorsClosingProgrammatically = true;
+    competitorsWin.close();
+  }
+  competitorsWin = null;
+  competitorsLoaded = false;
 }
 
 function buildKalkaZoneHtml() {
@@ -586,16 +727,17 @@ function buildKalkaZoneHtml() {
   }
   .mode-setup {
     border-radius: 12px;
-    background: rgba(255, 255, 255, 0.86);
+    background: rgba(255, 255, 255, 0.88);
     border: 2px dashed #0077FF;
-    -webkit-app-region: drag;
-    cursor: move;
+    cursor: grab;
+  }
+  .mode-setup:active {
+    cursor: grabbing;
   }
   .mode-transparent {
     border-radius: 10px;
     background: rgba(255, 255, 255, 0.02);
     border: 1.5px solid rgba(0, 119, 255, 0.28);
-    -webkit-app-region: no-drag;
   }
   .mode-transparent.stamped {
     background: rgba(0, 119, 255, 0.22) !important;
@@ -608,6 +750,7 @@ function buildKalkaZoneHtml() {
     pointer-events: none;
     text-align: center;
     line-height: 1.15;
+    padding: 0 4px;
   }
   .ghost-badge {
     position: absolute;
@@ -618,32 +761,18 @@ function buildKalkaZoneHtml() {
     color: rgba(0, 119, 255, 0.55);
     pointer-events: none;
   }
-  .test-btn {
-    margin-top: 3px;
-    padding: 2px 8px;
-    border-radius: 6px;
-    border: none;
-    background: #F2F3F7;
-    color: #1D2023;
-    font-size: 10px;
-    font-weight: 700;
-    cursor: pointer;
-    -webkit-app-region: no-drag;
-  }
-  .test-btn:hover { background: #E5E7EB; }
   .resize-grip {
     position: absolute;
     right: 2px;
     bottom: 2px;
-    width: 14px;
-    height: 14px;
-    border-radius: 3px;
-    background: rgba(0, 119, 255, 0.22);
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    background: rgba(0, 119, 255, 0.26);
     cursor: nwse-resize;
-    -webkit-app-region: no-drag;
   }
   .resize-grip:hover {
-    background: rgba(0, 119, 255, 0.45);
+    background: rgba(0, 119, 255, 0.5);
   }
 </style>
 </head>
@@ -651,16 +780,15 @@ function buildKalkaZoneHtml() {
   <div id="box" class="mode-setup">
     <div id="ghostBadge" class="ghost-badge" style="display:none;">1</div>
     <div id="label" class="title">1 • Таймер</div>
-    <button id="testBtn" class="test-btn" type="button">Тест</button>
     <div id="resizeGrip" class="resize-grip" title="Потяните для изменения размера кальки"></div>
   </div>
   <script>
     const TARGET_NAMES = { calls: 'Звонки', saved: 'Сохранение', timer: 'Таймер' };
-    let currentState = { id: '', index: 0, target: 'timer', displayMode: 'setup' };
+    const urlParams = new URLSearchParams(window.location.search);
+    let currentState = { id: urlParams.get('zoneId') || '', index: 0, target: 'timer', displayMode: 'setup' };
     const box = document.getElementById('box');
     const label = document.getElementById('label');
     const ghostBadge = document.getElementById('ghostBadge');
-    const testBtn = document.getElementById('testBtn');
     const resizeGrip = document.getElementById('resizeGrip');
 
     function render(st) {
@@ -668,7 +796,6 @@ function buildKalkaZoneHtml() {
       const isSetup = currentState.displayMode === 'setup';
       box.className = isSetup ? 'mode-setup' : 'mode-transparent';
       label.style.display = isSetup ? 'block' : 'none';
-      testBtn.style.display = isSetup ? 'inline-block' : 'none';
       resizeGrip.style.display = isSetup ? 'block' : 'none';
       ghostBadge.style.display = isSetup ? 'none' : 'block';
       const txt = (currentState.index + 1) + ' • ' + (TARGET_NAMES[currentState.target] || 'Таймер');
@@ -681,26 +808,39 @@ function buildKalkaZoneHtml() {
       setTimeout(() => box.classList.remove('stamped'), 210);
     }
 
-    function triggerSignal() {
-      flashStamp();
-      if (window.electronAPI && window.electronAPI.kalkaOverlaySendAction) {
-        window.electronAPI.kalkaOverlaySendAction({
-          type: 'trigger',
-          action: 'trigger',
-          id: currentState.id,
-          zoneId: currentState.id,
-          target: currentState.target,
-        });
+    // Свободное перетаскивание области кальки по всему рабочему столу (включая другие мониторы)
+    box.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || currentState.displayMode !== 'setup') return;
+      if (e.target === resizeGrip) return;
+      e.preventDefault();
+      try { box.setPointerCapture(e.pointerId); } catch {}
+      if (window.electronAPI && window.electronAPI.overlayDragStart) {
+        window.electronAPI.overlayDragStart({ kind: 'kalka-zone', zoneId: currentState.id });
       }
-    }
 
-    testBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      triggerSignal();
+      function onMove() {
+        if (window.electronAPI && window.electronAPI.overlayDragMove) {
+          window.electronAPI.overlayDragMove({ kind: 'kalka-zone', zoneId: currentState.id });
+        }
+      }
+
+      function onUp(ev) {
+        try { box.releasePointerCapture(ev.pointerId); } catch {}
+        box.removeEventListener('pointermove', onMove);
+        box.removeEventListener('pointerup', onUp);
+        box.removeEventListener('pointercancel', onUp);
+        if (window.electronAPI && window.electronAPI.overlayDragEnd) {
+          window.electronAPI.overlayDragEnd({ kind: 'kalka-zone', zoneId: currentState.id });
+        }
+      }
+
+      box.addEventListener('pointermove', onMove);
+      box.addEventListener('pointerup', onUp);
+      box.addEventListener('pointercancel', onUp);
     });
 
     resizeGrip.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || currentState.displayMode !== 'setup') return;
       e.preventDefault();
       e.stopPropagation();
       try { resizeGrip.setPointerCapture(e.pointerId); } catch {}
@@ -746,6 +886,9 @@ function buildKalkaZoneHtml() {
         }
       });
     }
+    if (window.electronAPI && window.electronAPI.overlayRequestState) {
+      window.electronAPI.overlayRequestState({ kind: 'kalka-zone', zoneId: currentState.id });
+    }
   </script>
 </body>
 </html>`;
@@ -758,13 +901,17 @@ function buildKalkaControlHtml() {
 <meta charset="utf-8" />
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; font-family: 'Segoe UI', system-ui, sans-serif; }
-  html, body { width: 100%; height: 100%; overflow: hidden; background: transparent; }
+  html, body { width: 100%; height: auto; overflow: hidden; background: transparent; }
+  .frame-pad {
+    padding: 8px;
+    width: 100%;
+  }
   .card {
     width: 100%;
-    height: 100%;
     background: #FFFFFF;
     border-radius: 22px;
-    border: 1px solid #EBECEF;
+    border: 1px solid #D9DCE2;
+    box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18);
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -775,18 +922,18 @@ function buildKalkaControlHtml() {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    -webkit-app-region: drag;
-    cursor: move;
+    cursor: grab;
   }
-  .header h3 { font-size: 15px; font-weight: 800; color: #1D2023; }
+  .header:active { cursor: grabbing; }
+  .header h3 { font-size: 15px; font-weight: 800; color: #1D2023; pointer-events: none; }
   .close-btn {
     width: 28px; height: 28px; border-radius: 999px; border: none;
     background: #F2F3F7; color: #1D2023; font-size: 15px; font-weight: 700;
-    cursor: pointer; -webkit-app-region: no-drag;
+    cursor: pointer;
     display: flex; align-items: center; justify-content: center;
   }
   .close-btn:hover { background: #E5E7EB; }
-  .body { padding: 14px; display: flex; flex-direction: column; gap: 12px; flex: 1; overflow-y: auto; }
+  .body { padding: 14px; display: flex; flex-direction: column; gap: 12px; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .lbl { font-size: 12px; font-weight: 600; color: #626C77; }
   .seg { display: inline-flex; background: #F2F3F7; padding: 2px; border-radius: 11px; border: 1px solid #E4E7EC; }
@@ -797,30 +944,41 @@ function buildKalkaControlHtml() {
   .seg button.active { background: #1D2023; color: #FFFFFF; }
   .stepper { display: flex; align-items: center; gap: 6px; }
   .step-btn {
-    width: 30px; height: 30px; border-radius: 10px; border: none;
-    background: #F2F3F7; color: #1D2023; font-size: 15px; font-weight: 700; cursor: pointer;
+    width: 30px; height: 30px; border-radius: 10px; border: none; padding: 0;
+    background: #F2F3F7; color: #1D2023; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; line-height: 1;
   }
   .step-btn:hover { background: #E5E7EB; }
   .count-inp {
-    width: 46px; height: 30px; border-radius: 10px; border: 1px solid #D5D8DD;
-    text-align: center; font-size: 12px; font-weight: 700; color: #1D2023; outline: none;
+    width: 46px; height: 30px; border-radius: 10px; border: 1px solid #D5D8DD; padding: 0;
+    text-align: center; font-size: 13px; font-weight: 700; color: #1D2023; outline: none;
+    line-height: 28px; font-variant-numeric: tabular-nums;
+    appearance: textfield; -moz-appearance: textfield;
+  }
+  .count-inp::-webkit-outer-spin-button,
+  .count-inp::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
   }
   .count-inp:focus { border-color: #0077FF; }
-  .zones-list { display: flex; flex-direction: column; gap: 7px; max-height: 220px; overflow-y: auto; }
+  .zones-list { display: flex; flex-direction: column; gap: 7px; max-height: 250px; overflow-y: auto; }
   .zone-item {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
-    background: #F8F9FB; padding: 6px 10px; border-radius: 14px; border: 1px solid #EBECEF;
+    display: flex; align-items: center; justify-content: space-between; gap: 7px;
+    background: #F8F9FB; padding: 6px 8px; border-radius: 14px; border: 1px solid #EBECEF;
   }
-  .zone-name { font-size: 12px; font-weight: 700; color: #1D2023; width: 62px; flex-shrink: 0; }
-  .target-group { display: flex; flex: 1; gap: 4px; }
+  .zone-name { font-size: 12px; font-weight: 700; color: #1D2023; width: 56px; flex-shrink: 0; white-space: nowrap; }
+  .target-group { display: flex; flex: 1; min-width: 0; gap: 5px; }
   .t-btn {
-    flex: 1; height: 27px; border-radius: 8px; border: 1px solid #D5D8DD;
+    flex: 1 1 auto; min-width: max-content; height: 28px; padding: 0 9px; border-radius: 8px; border: 1px solid #D5D8DD;
     background: #FFFFFF; color: #1D2023; font-size: 11px; font-weight: 600; cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; text-align: center;
+    white-space: nowrap; line-height: 1;
   }
   .t-btn.active { border-color: #0077FF; background: #F0F7FF; font-weight: 700; color: #0077FF; }
   .del-btn {
-    width: 28px; height: 28px; border-radius: 8px; border: none;
-    background: transparent; color: #94A3B8; font-size: 14px; cursor: pointer; flex-shrink: 0;
+    width: 26px; height: 26px; border-radius: 8px; border: none; padding: 0;
+    background: transparent; color: #94A3B8; font-size: 15px; cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; line-height: 1;
   }
   .del-btn:hover { background: #FEF2F2; color: #FF0032; }
   .add-link {
@@ -831,34 +989,39 @@ function buildKalkaControlHtml() {
 </style>
 </head>
 <body>
-  <div class="card">
-    <div class="header">
-      <h3>Калька</h3>
-      <button id="closeBtn" class="close-btn" type="button">×</button>
-    </div>
-    <div class="body">
-      <div class="row">
-        <span class="lbl">Режим</span>
-        <div class="seg" id="modeSeg">
-          <button type="button" data-mode="setup">Настройка</button>
-          <button type="button" data-mode="transparent">Прозрачный</button>
-          <button type="button" data-mode="off">Выкл</button>
-        </div>
+  <div id="framePad" class="frame-pad">
+    <div class="card">
+      <div id="dragHeader" class="header" title="Перетаскивайте окно Кальки свободно в любое место экрана">
+        <h3>Калька</h3>
+        <button id="closeBtn" class="close-btn" type="button">×</button>
       </div>
-      <div class="row">
-        <span class="lbl">Количество</span>
-        <div class="stepper">
-          <button id="minusBtn" class="step-btn" type="button">−</button>
-          <input id="countInp" class="count-inp" type="number" min="0" max="12" value="1" />
-          <button id="plusBtn" class="step-btn" type="button">+</button>
+      <div class="body">
+        <div class="row">
+          <span class="lbl">Режим</span>
+          <div class="seg" id="modeSeg">
+            <button type="button" data-mode="setup">Настройка</button>
+            <button type="button" data-mode="transparent">Прозрачный</button>
+            <button type="button" data-mode="off">Выкл</button>
+          </div>
         </div>
+        <div class="row">
+          <span class="lbl">Количество</span>
+          <div class="stepper">
+            <button id="minusBtn" class="step-btn" type="button" aria-label="Уменьшить"><svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2.25 6H9.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+            <input id="countInp" class="count-inp" type="number" min="0" max="12" value="1" />
+            <button id="plusBtn" class="step-btn" type="button" aria-label="Увеличить"><svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M6 2.25V9.75M2.25 6H9.75" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+          </div>
+        </div>
+        <div id="zonesList" class="zones-list"></div>
+        <button id="addBtn" class="add-link" type="button">+ Добавить кальку</button>
       </div>
-      <div id="zonesList" class="zones-list"></div>
-      <button id="addBtn" class="add-link" type="button">+ Добавить кальку</button>
     </div>
   </div>
   <script>
     let state = { zones: [], displayMode: 'setup' };
+    const framePad = document.getElementById('framePad');
+    const dragHeader = document.getElementById('dragHeader');
+    const closeBtn = document.getElementById('closeBtn');
     const modeSeg = document.getElementById('modeSeg');
     const countInp = document.getElementById('countInp');
     const zonesList = document.getElementById('zonesList');
@@ -867,6 +1030,14 @@ function buildKalkaControlHtml() {
       if (window.electronAPI && window.electronAPI.kalkaOverlaySendAction) {
         window.electronAPI.kalkaOverlaySendAction(payload);
       }
+    }
+
+    function syncControlHeight() {
+      requestAnimationFrame(() => {
+        const rect = framePad.getBoundingClientRect();
+        const h = Math.max(190, Math.min(540, Math.ceil(rect.height) + 2));
+        send({ type: 'resize-control', height: h });
+      });
     }
 
     function render(next) {
@@ -894,9 +1065,42 @@ function buildKalkaControlHtml() {
           '<button type="button" class="del-btn" data-del="' + z.id + '">×</button>';
         zonesList.appendChild(row);
       });
+      syncControlHeight();
     }
 
-    document.getElementById('closeBtn').addEventListener('click', () => send({ type: 'close-control' }));
+    // Свободное перетаскивание окна управления Калькой за пределы программы и между мониторами
+    dragHeader.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest('button, input')) return;
+      e.preventDefault();
+      try { dragHeader.setPointerCapture(e.pointerId); } catch {}
+      if (window.electronAPI && window.electronAPI.overlayDragStart) {
+        window.electronAPI.overlayDragStart({ kind: 'kalka-control' });
+      }
+
+      function onMove() {
+        if (window.electronAPI && window.electronAPI.overlayDragMove) {
+          window.electronAPI.overlayDragMove({ kind: 'kalka-control' });
+        }
+      }
+
+      function onUp(ev) {
+        try { dragHeader.releasePointerCapture(ev.pointerId); } catch {}
+        dragHeader.removeEventListener('pointermove', onMove);
+        dragHeader.removeEventListener('pointerup', onUp);
+        dragHeader.removeEventListener('pointercancel', onUp);
+        if (window.electronAPI && window.electronAPI.overlayDragEnd) {
+          window.electronAPI.overlayDragEnd({ kind: 'kalka-control' });
+        }
+      }
+
+      dragHeader.addEventListener('pointermove', onMove);
+      dragHeader.addEventListener('pointerup', onUp);
+      dragHeader.addEventListener('pointercancel', onUp);
+    });
+
+    closeBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    closeBtn.addEventListener('click', () => send({ type: 'close-control' }));
     modeSeg.addEventListener('click', (e) => {
       const btn = e.target.closest('button[data-mode]');
       if (btn) send({ type: 'set-mode', displayMode: btn.dataset.mode });
@@ -922,6 +1126,9 @@ function buildKalkaControlHtml() {
         if (data && data.kind === 'kalka-control') render(data);
       });
     }
+    if (window.electronAPI && window.electronAPI.overlayRequestState) {
+      window.electronAPI.overlayRequestState({ kind: 'kalka-control' });
+    }
   </script>
 </body>
 </html>`;
@@ -941,39 +1148,40 @@ function buildReadyTimerHtml() {
     height: max-content;
     align-items: center;
     position: relative;
+    padding: 8px;
   }
   .timer-card {
     background: #FFFFFF;
-    border: 1px solid #EBECEF;
+    border: 1px solid #D9DCE2;
     border-radius: 16px;
+    box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18);
     overflow: hidden;
   }
   .drag-surface {
-    -webkit-app-region: drag;
-    cursor: move;
+    cursor: grab;
   }
-  .no-drag {
-    -webkit-app-region: no-drag;
+  .drag-surface:active {
+    cursor: grabbing;
   }
   /* Полукруглый полупрозрачный язычок справа от прямоугольника таймера для растягивания и увеличения */
   .pull-tab {
     width: 16px;
     height: 36px;
     border-radius: 0 999px 999px 0;
-    background: rgba(255, 255, 255, 0.64);
-    border: 1px solid rgba(213, 216, 221, 0.88);
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid rgba(213, 216, 221, 0.92);
     border-left: none;
+    box-shadow: 2px 4px 12px rgba(15, 23, 42, 0.12);
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 2px;
     cursor: ew-resize;
-    -webkit-app-region: no-drag;
     flex-shrink: 0;
     transition: background 0.15s;
   }
   .pull-tab:hover {
-    background: rgba(255, 255, 255, 0.92);
+    background: rgba(255, 255, 255, 0.96);
   }
   .pull-bar {
     width: 1.5px;
@@ -987,8 +1195,10 @@ function buildReadyTimerHtml() {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    cursor: grab;
   }
-  .header h3 { font-size: 13.5px; font-weight: 800; color: #1D2023; }
+  .header:active { cursor: grabbing; }
+  .header h3 { font-size: 13.5px; font-weight: 800; color: #1D2023; pointer-events: none; }
   .close-btn {
     width: 26px; height: 26px; border-radius: 999px; border: none;
     background: #F2F3F7; color: #1D2023; font-size: 14px; font-weight: 700;
@@ -1037,36 +1247,56 @@ function buildReadyTimerHtml() {
   .setup-body { padding: 12px 13px; display: flex; flex-direction: column; gap: 10px; }
   .section { padding-top: 8px; border-top: 1px solid #EBECEF; display: flex; flex-direction: column; gap: 6px; }
   .row-between { display: flex; align-items: center; justify-content: space-between; }
-  .lbl { font-size: 11.5px; font-weight: 600; color: #626C77; }
-  .fav-add { border: none; background: transparent; color: #0077FF; font-size: 11.5px; font-weight: 700; cursor: pointer; }
-  .fav-add:hover { color: #0055CC; }
-  .inputs-row { display: flex; align-items: center; gap: 5px; }
-  .inp-wrap {
-    flex: 1; display: flex; align-items: center; justify-content: space-between;
-    background: #FFFFFF; padding: 0 7px; height: 30px; border-radius: 10px; border: 1px solid #D5D8DD;
+  .lbl { font-size: 11px; font-weight: 600; color: #8C95A0; }
+  .inputs-row { display: flex; align-items: center; gap: 6px; }
+  .time-group {
+    flex: 1; display: flex; align-items: center; justify-content: center;
+    background: #FFFFFF; padding: 0 10px; height: 32px; border-radius: 12px;
+    border: 1px solid #D5D8DD; transition: border-color 0.15s;
   }
-  .inp-wrap:focus-within { border-color: #0077FF; }
-  .inp-wrap input {
-    width: 100%; border: none; outline: none; font-size: 12px; font-weight: 700; color: #1D2023;
+  .time-group:focus-within { border-color: #0077FF; box-shadow: 0 0 0 1px rgba(0, 119, 255, 0.25); }
+  .time-seg {
+    display: inline-flex; align-items: baseline; justify-content: center; cursor: text;
   }
-  .inp-wrap span { font-size: 10.5px; color: #8C95A0; margin-left: 3px; }
+  .time-seg input {
+    width: 26px; text-align: right; border: none; outline: none; background: transparent;
+    font-size: 12px; font-weight: 700; color: #1D2023; font-variant-numeric: tabular-nums;
+    -moz-appearance: textfield;
+  }
+  .time-seg input::-webkit-outer-spin-button,
+  .time-seg input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+  .time-seg span { font-size: 11px; font-weight: 500; color: #8C95A0; margin-left: 2px; user-select: none; }
+  .time-colon { color: #C8CDD5; font-size: 12px; font-weight: 700; margin: 0 7px; user-select: none; }
   .ok-btn {
-    height: 30px; padding: 0 10px; border-radius: 10px; border: none;
-    background: #F2F3F7; color: #1D2023; font-size: 11.5px; font-weight: 700; cursor: pointer;
+    height: 32px; padding: 0 12px; border-radius: 12px; border: none;
+    background: #F2F3F7; color: #1D2023; font-size: 12px; font-weight: 700; cursor: pointer; flex-shrink: 0;
   }
   .ok-btn:hover { background: #E5E7EB; }
-  .fav-list { display: flex; flex-wrap: wrap; gap: 5px; max-height: 76px; overflow-y: auto; }
-  .fav-chip {
-    display: inline-flex; align-items: center; gap: 4px; padding: 0 4px 0 9px; height: 26px;
-    border-radius: 10px; border: 1px solid #EBECEF; background: #F8F9FB;
+  .fav-list { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 5px 0 0; max-height: 92px; overflow-y: auto; }
+  .fav-chip-wrap { position: relative; display: inline-flex; }
+  .fav-pick {
+    height: 28px; padding: 0 10px; border-radius: 12px; border: 1px solid #EBECEF;
+    background: #F8F9FB; font-size: 12px; font-weight: 700; color: #1D2023;
+    font-variant-numeric: tabular-nums; cursor: pointer; transition: all 0.15s;
   }
-  .fav-chip.active { border-color: #0077FF; background: #F2F3F7; }
-  .fav-pick { border: none; background: transparent; font-size: 11.5px; font-weight: 700; color: #1D2023; cursor: pointer; }
+  .fav-pick:hover { background: #F2F3F7; }
+  .fav-pick.active { border-color: #0077FF; background: #F2F7FF; color: #0055CC; }
   .fav-del {
-    width: 18px; height: 18px; border-radius: 5px; border: none;
-    background: transparent; color: #94A3B8; font-size: 12px; cursor: pointer;
+    opacity: 0; position: absolute; top: -6px; right: -6px;
+    width: 16px; height: 16px; border-radius: 999px; border: 1px solid #D5D8DD;
+    background: #FFFFFF; color: #626C77; font-size: 11px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; transition: all 0.15s; box-shadow: 0 1px 2px rgba(0,0,0,0.08);
   }
-  .fav-del:hover { background: #FEF2F2; color: #FF0032; }
+  .fav-chip-wrap:hover .fav-del,
+  .fav-del:focus { opacity: 1; }
+  .fav-del:hover { background: #FF0032; border-color: #FF0032; color: #FFFFFF; }
+  .fav-save-chip {
+    height: 28px; padding: 0 10px; border-radius: 12px; border: 1px dashed #C8CDD5;
+    background: transparent; color: #626C77; font-size: 12px; font-weight: 700;
+    display: inline-flex; align-items: center; gap: 4px; cursor: pointer; transition: all 0.15s;
+  }
+  .fav-save-chip:hover { border-color: #0077FF; background: #F2F7FF; color: #0077FF; }
 </style>
 </head>
 <body>
@@ -1079,13 +1309,13 @@ function buildReadyTimerHtml() {
   </div>
   <script>
     let state = {
-      remainingSeconds: 3600,
-      targetSeconds: 3600,
+      remainingSeconds: 27000,
+      targetSeconds: 27000,
       isRunning: false,
       favorites: [3600, 7200, 14400],
       scale: 1,
     };
-    let hVal = '1', mVal = '0', sVal = '0';
+    let hVal = '7', mVal = '30', sVal = '0';
     let lastTargetSec = -1;
     let isPullingScale = false;
 
@@ -1110,13 +1340,44 @@ function buildReadyTimerHtml() {
     function syncWindowSize() {
       requestAnimationFrame(() => {
         const rect = rootWrap.getBoundingClientRect();
-        const w = Math.ceil(rect.width) + 4;
-        const h = Math.ceil(rect.height) + 4;
+        const w = Math.ceil(rect.width) + 2;
+        const h = Math.ceil(rect.height) + 2;
         if (w > 40 && h > 20) {
           send({ type: 'resize-window', width: w, height: h });
         }
       });
     }
+
+    // Свободное перетаскивание окна Таймера Ready за пределы программы и на любой монитор
+    timerCard.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest('button, input, label, select, textarea')) return;
+      e.preventDefault();
+      try { timerCard.setPointerCapture(e.pointerId); } catch {}
+      if (window.electronAPI && window.electronAPI.overlayDragStart) {
+        window.electronAPI.overlayDragStart({ kind: 'ready-timer' });
+      }
+
+      function onMove() {
+        if (window.electronAPI && window.electronAPI.overlayDragMove) {
+          window.electronAPI.overlayDragMove({ kind: 'ready-timer' });
+        }
+      }
+
+      function onUp(ev) {
+        try { timerCard.releasePointerCapture(ev.pointerId); } catch {}
+        timerCard.removeEventListener('pointermove', onMove);
+        timerCard.removeEventListener('pointerup', onUp);
+        timerCard.removeEventListener('pointercancel', onUp);
+        if (window.electronAPI && window.electronAPI.overlayDragEnd) {
+          window.electronAPI.overlayDragEnd({ kind: 'ready-timer' });
+        }
+      }
+
+      timerCard.addEventListener('pointermove', onMove);
+      timerCard.addEventListener('pointerup', onUp);
+      timerCard.addEventListener('pointercancel', onUp);
+    });
 
     let renderedCompactState = null;
     let renderedScale = null;
@@ -1155,7 +1416,7 @@ function buildReadyTimerHtml() {
           existingBox.textContent = fmtHms(state.remainingSeconds);
           existingBox.className = 'time-box ' + (state.isRunning ? 'running' : '');
           existingToggle.textContent = state.isRunning ? 'Пауза' : 'Старт';
-          existingToggle.className = 'no-drag ' + (state.isRunning ? 'btn-pause' : 'btn-start');
+          existingToggle.className = state.isRunning ? 'btn-pause' : 'btn-start';
           return;
         }
         renderedCompactState = true;
@@ -1171,10 +1432,10 @@ function buildReadyTimerHtml() {
             '<div id="compactTimeBox" class="time-box ' + (state.isRunning ? 'running' : '') + '" style="height:' + boxH + 'px;padding:0 ' + padXTime + 'px;border-radius:' + radPx + 'px;font-size:' + fontTime + 'px;">' +
               fmtHms(state.remainingSeconds) +
             '</div>' +
-            '<button id="toggleBtn" type="button" class="no-drag ' + (state.isRunning ? 'btn-pause' : 'btn-start') + '" style="height:' + boxH + 'px;padding:0 ' + padXBtn + 'px;border-radius:' + radPx + 'px;font-size:' + fontBtn + 'px;">' +
+            '<button id="toggleBtn" type="button" class="' + (state.isRunning ? 'btn-pause' : 'btn-start') + '" style="height:' + boxH + 'px;padding:0 ' + padXBtn + 'px;border-radius:' + radPx + 'px;font-size:' + fontBtn + 'px;">' +
               (state.isRunning ? 'Пауза' : 'Старт') +
             '</button>' +
-            '<button id="resetBtn" type="button" class="no-drag btn-reset" style="height:' + boxH + 'px;padding:0 ' + Math.round(12 * s) + 'px;border-radius:' + radPx + 'px;font-size:' + fontBtn + 'px;">' +
+            '<button id="resetBtn" type="button" class="btn-reset" style="height:' + boxH + 'px;padding:0 ' + Math.round(12 * s) + 'px;border-radius:' + radPx + 'px;font-size:' + fontBtn + 'px;">' +
               'Сброс' +
             '</button>' +
           '</div>';
@@ -1197,42 +1458,44 @@ function buildReadyTimerHtml() {
         timerCard.style.width = Math.max(300, Math.round(300 * s)) + 'px';
         timerCard.style.borderRadius = Math.round(16 * Math.min(1.4, s)) + 'px';
 
-        const favHtml = (state.favorites && state.favorites.length > 0)
-          ? '<div class="section">' +
-              '<span class="lbl">Избранное</span>' +
-              '<div class="fav-list">' +
-                state.favorites.map((f) =>
-                  '<div class="fav-chip ' + (f === state.targetSeconds ? 'active' : '') + '">' +
-                    '<button type="button" class="fav-pick" data-fav="' + f + '">' + fmtHms(f) + '</button>' +
-                    '<button type="button" class="fav-del" data-delfav="' + f + '">×</button>' +
-                  '</div>'
-                ).join('') +
-              '</div>' +
-            '</div>'
-          : '';
+        const favItems = (state.favorites || []).map((f) =>
+          '<div class="fav-chip-wrap">' +
+            '<button type="button" class="fav-pick ' + (f === state.targetSeconds ? 'active' : '') + '" data-fav="' + f + '">' + fmtHms(f) + '</button>' +
+            '<button type="button" class="fav-del" data-delfav="' + f + '" title="Удалить">×</button>' +
+          '</div>'
+        ).join('');
+
+        const favHtml =
+          '<div class="section">' +
+            '<span class="lbl">Избранное</span>' +
+            '<div class="fav-list">' +
+              favItems +
+              '<button id="addFavBtn" type="button" class="fav-save-chip" title="Сохранить текущее время в избранное">+ Сохранить</button>' +
+            '</div>' +
+          '</div>';
 
         timerCard.innerHTML =
-          '<div class="header drag-surface">' +
+          '<div class="header drag-surface" title="Перетаскивайте таймер свободно в любое место экрана">' +
             '<h3>Таймер Ready</h3>' +
-            '<button id="closeBtn" class="close-btn no-drag" type="button">×</button>' +
+            '<button id="closeBtn" class="close-btn" type="button">×</button>' +
           '</div>' +
           '<div class="setup-body">' +
             '<div style="display:flex;align-items:center;gap:' + gapPx + 'px;">' +
-              '<div id="setupTimeBox" class="time-box" style="flex:1;height:' + boxH + 'px;padding:0 ' + padXTime + 'px;border-radius:' + radPx + 'px;font-size:' + fontTime + 'px;">' +
+              '<div id="setupTimeBox" class="time-box drag-surface" style="flex:1;height:' + boxH + 'px;padding:0 ' + padXTime + 'px;border-radius:' + radPx + 'px;font-size:' + fontTime + 'px;">' +
                 fmtHms(state.remainingSeconds) +
               '</div>' +
               '<button id="startBtn" type="button" class="btn-start" style="height:' + boxH + 'px;padding:0 ' + padXBtn + 'px;border-radius:' + radPx + 'px;font-size:' + fontBtn + 'px;">Старт</button>' +
               '<button id="resetBtn" type="button" class="btn-reset" style="height:' + boxH + 'px;padding:0 ' + Math.round(12 * s) + 'px;border-radius:' + radPx + 'px;font-size:' + fontBtn + 'px;">Сброс</button>' +
             '</div>' +
             '<div class="section">' +
-              '<div class="row-between">' +
-                '<span class="lbl">Время</span>' +
-                '<button id="addFavBtn" type="button" class="fav-add">+ В избранное</button>' +
-              '</div>' +
               '<div class="inputs-row">' +
-                '<label class="inp-wrap"><input id="hInp" type="number" min="0" max="99" value="' + hVal + '" /><span>ч</span></label>' +
-                '<label class="inp-wrap"><input id="mInp" type="number" min="0" max="9999" value="' + mVal + '" /><span>м</span></label>' +
-                '<label class="inp-wrap"><input id="sInp" type="number" min="0" max="99999" value="' + sVal + '" /><span>с</span></label>' +
+                '<div class="time-group">' +
+                  '<label class="time-seg"><input id="hInp" type="number" inputmode="numeric" min="0" max="99" value="' + hVal + '" /><span>ч</span></label>' +
+                  '<span class="time-colon">:</span>' +
+                  '<label class="time-seg"><input id="mInp" type="number" inputmode="numeric" min="0" max="9999" value="' + mVal + '" /><span>м</span></label>' +
+                  '<span class="time-colon">:</span>' +
+                  '<label class="time-seg"><input id="sInp" type="number" inputmode="numeric" min="0" max="99999" value="' + sVal + '" /><span>с</span></label>' +
+                '</div>' +
                 '<button id="okBtn" type="button" class="ok-btn">ОК</button>' +
               '</div>' +
             '</div>' +
@@ -1245,6 +1508,15 @@ function buildReadyTimerHtml() {
         hInp.addEventListener('input', (e) => { hVal = e.target.value; });
         mInp.addEventListener('input', (e) => { mVal = e.target.value; });
         sInp.addEventListener('input', (e) => { sVal = e.target.value; });
+        const onEnterApply = (e) => {
+          if (e.key === 'Enter') {
+            const total = computeSec();
+            if (total > 0) send({ type: 'apply-duration', totalSeconds: total });
+          }
+        };
+        hInp.addEventListener('keydown', onEnterApply);
+        mInp.addEventListener('keydown', onEnterApply);
+        sInp.addEventListener('keydown', onEnterApply);
 
         function computeSec() {
           const h = Math.max(0, Math.floor(Number(hVal) || 0));
@@ -1329,10 +1601,127 @@ function buildReadyTimerHtml() {
         }
       });
     }
+    if (window.electronAPI && window.electronAPI.overlayRequestState) {
+      window.electronAPI.overlayRequestState({ kind: 'ready-timer' });
+    }
   </script>
 </body>
 </html>`;
 }
+
+// IPC нативного перетаскивания любого выносного окна по всему рабочему столу и между мониторами Windows
+ipcMain.on('overlay-drag-start', (_event, payload) => {
+  const { kind, zoneId } = payload || {};
+  const win = resolveOverlayWindowByTarget(kind, zoneId);
+  if (!win || win.isDestroyed()) return;
+  try {
+    activeOverlayDrag = {
+      win,
+      kind,
+      zoneId: zoneId || null,
+      startCursor: screen.getCursorScreenPoint(),
+      startBounds: win.getBounds(),
+    };
+    if (kind === 'kalka-zone' && zoneId) {
+      const entry = kalkaOverlayWindows.get(zoneId);
+      if (entry) entry.suppressBoundsEvent = true;
+    }
+  } catch {
+    activeOverlayDrag = null;
+  }
+});
+
+ipcMain.on('overlay-drag-move', (_event, payload) => {
+  if (!activeOverlayDrag || !activeOverlayDrag.win || activeOverlayDrag.win.isDestroyed()) return;
+  const { kind, zoneId } = payload || {};
+  if (activeOverlayDrag.kind !== kind) return;
+  if (kind === 'kalka-zone' && activeOverlayDrag.zoneId !== (zoneId || null)) return;
+  try {
+    const cur = screen.getCursorScreenPoint();
+    const dx = cur.x - activeOverlayDrag.startCursor.x;
+    const dy = cur.y - activeOverlayDrag.startCursor.y;
+    const nextX = Math.round(activeOverlayDrag.startBounds.x + dx);
+    const nextY = Math.round(activeOverlayDrag.startBounds.y + dy);
+    activeOverlayDrag.win.setBounds({
+      x: nextX,
+      y: nextY,
+      width: activeOverlayDrag.startBounds.width,
+      height: activeOverlayDrag.startBounds.height,
+    });
+  } catch {
+    // ignore
+  }
+});
+
+ipcMain.on('overlay-drag-end', (_event, payload) => {
+  const drag = activeOverlayDrag;
+  activeOverlayDrag = null;
+  if (!drag || !drag.win || drag.win.isDestroyed()) return;
+  try {
+    const b = drag.win.getBounds();
+    if (drag.kind === 'ready-timer') {
+      lastReadyTimerPos = { x: b.x, y: b.y };
+    } else if (drag.kind === 'competitors') {
+      lastCompetitorsPos = { x: b.x, y: b.y };
+    } else if (drag.kind === 'kalka-control') {
+      lastKalkaControlPos = { x: b.x, y: b.y };
+    } else if (drag.kind === 'kalka-zone' && drag.zoneId) {
+      const entry = kalkaOverlayWindows.get(drag.zoneId);
+      if (entry) entry.suppressBoundsEvent = false;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('kalka-state-changed-from-overlay', {
+          type: 'zone-bounds',
+          action: 'zone-bounds',
+          id: drag.zoneId,
+          zoneId: drag.zoneId,
+          x: b.x,
+          y: b.y,
+          width: b.width,
+          height: b.height,
+        });
+      }
+    }
+  } catch {
+    // ignore
+  }
+});
+
+// Немедленная выдача актуального состояния сразу после загрузки скрипта выносного окна
+ipcMain.on('overlay-request-state', (event, payload) => {
+  const { kind, zoneId } = payload || {};
+  try {
+    if (kind === 'ready-timer' && latestReadyTimerPayload) {
+      readyTimerLoaded = true;
+      event.sender.send('overlay-state-push', {
+        kind: 'ready-timer',
+        ...latestReadyTimerPayload,
+      });
+    } else if (kind === 'kalka-control') {
+      kalkaControlLoaded = true;
+      event.sender.send('overlay-state-push', {
+        kind: 'kalka-control',
+        ...latestKalkaPayload,
+      });
+    } else if (kind === 'kalka-zone' && zoneId) {
+      const entry = kalkaOverlayWindows.get(zoneId);
+      if (entry) entry.loaded = true;
+      const zones = latestKalkaPayload.zones || [];
+      const idx = zones.findIndex((z) => z.id === zoneId);
+      const zone = idx >= 0 ? zones[idx] : entry;
+      if (zone) {
+        event.sender.send('overlay-state-push', {
+          kind: 'kalka-zone',
+          id: zoneId,
+          index: idx >= 0 ? idx : (entry ? entry.index : 0),
+          target: zone.target || 'timer',
+          displayMode: latestKalkaPayload.displayMode || 'setup',
+        });
+      }
+    }
+  } catch {
+    // ignore
+  }
+});
 
 // Синхронизация выносных окон «Калька» (окно настроек + прозрачные квадраты поверх всех программ Windows)
 ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
@@ -1345,15 +1734,48 @@ ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
     if (isOpen) {
       if (!kalkaControlWin || kalkaControlWin.isDestroyed()) {
         kalkaControlLoaded = false;
+        let ctrlX = 140;
+        let ctrlY = 96;
+        if (lastKalkaControlPos) {
+          const safePos = clampPositionToDisplays(lastKalkaControlPos.x, lastKalkaControlPos.y, 408, 360);
+          ctrlX = safePos.x;
+          ctrlY = safePos.y;
+        } else {
+          try {
+            const refBounds = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null;
+            const wa = refBounds
+              ? screen.getDisplayMatching(refBounds).workArea
+              : screen.getPrimaryDisplay().workArea;
+            ctrlX = refBounds
+              ? Math.min(wa.x + wa.width - 418, Math.max(wa.x + 12, refBounds.x + refBounds.width - 424))
+              : wa.x + wa.width - 424;
+            ctrlY = refBounds
+              ? Math.max(wa.y + 12, refBounds.y + 76)
+              : wa.y + 76;
+          } catch {
+            // ignore
+          }
+        }
+
         kalkaControlWin = new BrowserWindow({
-          width: 344,
-          height: 390,
+          x: Math.round(ctrlX),
+          y: Math.round(ctrlY),
+          width: 408,
+          height: 360,
           frame: false,
+          thickFrame: false,
           transparent: true,
+          backgroundColor: '#00000000',
+          autoHideMenuBar: true,
           alwaysOnTop: true,
           skipTaskbar: true,
-          resizable: false,
-          hasShadow: true,
+          resizable: true,
+          maximizable: false,
+          minimizable: false,
+          fullscreenable: false,
+          movable: true,
+          hasShadow: false,
+          show: false,
           webPreferences: {
             preload: overlayPreload,
             nodeIntegration: false,
@@ -1361,10 +1783,8 @@ ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
             sandbox: false,
           },
         });
-        kalkaControlWin.setAlwaysOnTop(true, 'screen-saver');
-        kalkaControlWin.loadURL(
-          'data:text/html;charset=utf-8,' + encodeURIComponent(buildKalkaControlHtml())
-        );
+        configureFramelessOverlayWindow(kalkaControlWin);
+        loadOverlayWindowContent(kalkaControlWin, 'kalka-control.html', buildKalkaControlHtml());
         kalkaControlWin.webContents.on('did-finish-load', () => {
           kalkaControlLoaded = true;
           if (kalkaControlWin && !kalkaControlWin.isDestroyed()) {
@@ -1372,6 +1792,18 @@ ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
               kind: 'kalka-control',
               ...latestKalkaPayload,
             });
+            kalkaControlWin.show();
+            try { kalkaControlWin.moveTop(); } catch {}
+          }
+        });
+        setTimeout(() => {
+          if (kalkaControlWin && !kalkaControlWin.isDestroyed() && !kalkaControlWin.isVisible()) {
+            kalkaControlWin.show();
+          }
+        }, 450);
+        kalkaControlWin.on('blur', () => {
+          if (activeOverlayDrag && activeOverlayDrag.kind === 'kalka-control') {
+            activeOverlayDrag = null;
           }
         });
         kalkaControlWin.on('closed', () => {
@@ -1389,8 +1821,18 @@ ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
           kind: 'kalka-control',
           ...latestKalkaPayload,
         });
+        if (!kalkaControlWin.isVisible()) {
+          kalkaControlWin.show();
+          kalkaControlWin.moveTop();
+        }
       }
     } else if (kalkaControlWin && !kalkaControlWin.isDestroyed()) {
+      try {
+        const b = kalkaControlWin.getBounds();
+        lastKalkaControlPos = { x: b.x, y: b.y };
+      } catch {
+        // ignore
+      }
       kalkaControlWin.close();
       kalkaControlWin = null;
       kalkaControlLoaded = false;
@@ -1421,25 +1863,37 @@ ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
     }
 
     const isSetup = displayMode === 'setup';
+    const zoneHtmlContent = buildKalkaZoneHtml();
 
     zones.forEach((zone, idx) => {
       let entry = kalkaOverlayWindows.get(zone.id);
       if (!entry || !entry.win || entry.win.isDestroyed()) {
-        const initX = typeof zone.x === 'number' ? Math.round(zone.x) : 160 + idx * 28;
-        const initY = typeof zone.y === 'number' ? Math.round(zone.y) : 140 + idx * 28;
+        const zW = Math.max(44, Math.round(zone.width || 112));
+        const zH = Math.max(28, Math.round(zone.height || 56));
+        const rawX = typeof zone.x === 'number' ? Math.round(zone.x) : 160 + idx * 28;
+        const rawY = typeof zone.y === 'number' ? Math.round(zone.y) : 140 + idx * 28;
+        const clamped = clampPositionToDisplays(rawX, rawY, zW, zH);
+
         const win = new BrowserWindow({
-          x: initX,
-          y: initY,
-          width: Math.max(44, Math.round(zone.width || 112)),
-          height: Math.max(28, Math.round(zone.height || 56)),
+          x: clamped.x,
+          y: clamped.y,
+          width: zW,
+          height: zH,
           frame: false,
+          thickFrame: false,
           transparent: true,
+          backgroundColor: '#00000000',
+          autoHideMenuBar: true,
           alwaysOnTop: true,
           skipTaskbar: true,
-          resizable: false,
-          movable: isSetup,
+          resizable: true,
+          maximizable: false,
+          minimizable: false,
+          fullscreenable: false,
+          movable: true,
           focusable: isSetup,
           hasShadow: false,
+          show: false,
           webPreferences: {
             preload: overlayPreload,
             nodeIntegration: false,
@@ -1447,10 +1901,9 @@ ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
             sandbox: false,
           },
         });
-        win.setAlwaysOnTop(true, 'screen-saver');
-        win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+        configureFramelessOverlayWindow(win);
         // В режиме «Прозрачный» окно 100% пропускает клики сквозь себя на кнопку под ним!
-        win.setIgnoreMouseEvents(!isSetup, { forward: true });
+        try { win.setIgnoreMouseEvents(!isSetup, { forward: true }); } catch {}
 
         entry = {
           win,
@@ -1458,10 +1911,11 @@ ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
           suppressBoundsEvent: false,
           target: zone.target,
           index: idx,
+          lastDisplayMode: displayMode,
         };
         kalkaOverlayWindows.set(zone.id, entry);
 
-        win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(buildKalkaZoneHtml()));
+        loadOverlayWindowContent(win, 'kalka-zone.html', zoneHtmlContent, { zoneId: zone.id });
         win.webContents.on('did-finish-load', () => {
           entry.loaded = true;
           if (!win.isDestroyed()) {
@@ -1472,28 +1926,16 @@ ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
               target: zone.target,
               displayMode,
             });
+            try { win.showInactive(); } catch { win.show(); }
+            try { win.moveTop(); } catch {}
           }
         });
-
-        const sendBoundsToMain = () => {
-          if (entry.suppressBoundsEvent || win.isDestroyed()) return;
-          const b = win.getBounds();
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('kalka-state-changed-from-overlay', {
-              type: 'zone-bounds',
-              action: 'zone-bounds',
-              id: zone.id,
-              zoneId: zone.id,
-              x: b.x,
-              y: b.y,
-              width: b.width,
-              height: b.height,
-            });
+        setTimeout(() => {
+          if (!win.isDestroyed() && !win.isVisible()) {
+            try { win.showInactive(); } catch { win.show(); }
           }
-        };
+        }, 450);
 
-        win.on('moved', sendBoundsToMain);
-        win.on('resized', sendBoundsToMain);
         win.on('closed', () => {
           kalkaOverlayWindows.delete(zone.id);
         });
@@ -1501,11 +1943,13 @@ ipcMain.handle('kalka-sync-windows', async (_event, payload) => {
         const { win } = entry;
         entry.target = zone.target;
         entry.index = idx;
-        win.setResizable(false);
-        win.setMovable(isSetup);
-        win.setFocusable(isSetup);
-        win.setIgnoreMouseEvents(!isSetup, { forward: true });
-        win.setAlwaysOnTop(true, 'screen-saver');
+        // Меняем нативные свойства окна ТОЛЬКО при реальной смене режима (чтобы не прерывать перетаскивание!)
+        if (entry.lastDisplayMode !== displayMode) {
+          entry.lastDisplayMode = displayMode;
+          win.setFocusable(isSetup);
+          win.setIgnoreMouseEvents(!isSetup, { forward: true });
+          win.setAlwaysOnTop(true, 'screen-saver');
+        }
         if (entry.loaded) {
           win.webContents.send('overlay-state-push', {
             kind: 'kalka-zone',
@@ -1535,6 +1979,21 @@ ipcMain.on('kalka-overlay-action', (_event, payload) => {
     return;
   }
 
+  if (act === 'resize-control') {
+    if (kalkaControlWin && !kalkaControlWin.isDestroyed() && (!activeOverlayDrag || activeOverlayDrag.kind !== 'kalka-control')) {
+      const nextH = Math.max(190, Math.min(540, Math.round(Number(payload.height) || 360)));
+      try {
+        const b = kalkaControlWin.getBounds();
+        if (Math.abs(b.height - nextH) > 2) {
+          kalkaControlWin.setBounds({ x: b.x, y: b.y, width: b.width, height: nextH });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
   if (act === 'resize-zone' && zId) {
     const entry = kalkaOverlayWindows.get(zId);
     if (entry && entry.win && !entry.win.isDestroyed()) {
@@ -1542,9 +2001,19 @@ ipcMain.on('kalka-overlay-action', (_event, payload) => {
       const nextW = Math.max(44, Math.min(520, Math.round(Number(payload.width) || b.width)));
       const nextH = Math.max(28, Math.min(360, Math.round(Number(payload.height) || b.height)));
       try {
-        entry.win.setResizable(true);
         entry.win.setBounds({ x: b.x, y: b.y, width: nextW, height: nextH });
-        entry.win.setResizable(false);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('kalka-state-changed-from-overlay', {
+            type: 'zone-bounds',
+            action: 'zone-bounds',
+            id: zId,
+            zoneId: zId,
+            x: b.x,
+            y: b.y,
+            width: nextW,
+            height: nextH,
+          });
+        }
       } catch {
         // ignore
       }
@@ -1572,6 +2041,12 @@ ipcMain.handle('ready-timer-sync-window', async (_event, payload) => {
 
     if (!isOpen) {
       if (readyTimerWin && !readyTimerWin.isDestroyed()) {
+        try {
+          const b = readyTimerWin.getBounds();
+          lastReadyTimerPos = { x: b.x, y: b.y };
+        } catch {
+          // ignore
+        }
         readyTimerWin.close();
       }
       readyTimerWin = null;
@@ -1583,33 +2058,46 @@ ipcMain.handle('ready-timer-sync-window', async (_event, payload) => {
       readyTimerLoaded = false;
       let startX = 180;
       let startY = 120;
-      try {
-        const refBounds = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null;
-        const wa = refBounds
-          ? screen.getDisplayMatching(refBounds).workArea
-          : screen.getPrimaryDisplay().workArea;
-        startX = refBounds
-          ? Math.min(wa.x + wa.width - 350, Math.max(wa.x + 12, refBounds.x + refBounds.width - 360))
-          : wa.x + wa.width - 360;
-        startY = refBounds
-          ? Math.max(wa.y + 12, refBounds.y + 84)
-          : wa.y + 84;
-      } catch {
-        // ignore
+      if (lastReadyTimerPos) {
+        const safePos = clampPositionToDisplays(lastReadyTimerPos.x, lastReadyTimerPos.y, 350, 260);
+        startX = safePos.x;
+        startY = safePos.y;
+      } else {
+        try {
+          const refBounds = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null;
+          const wa = refBounds
+            ? screen.getDisplayMatching(refBounds).workArea
+            : screen.getPrimaryDisplay().workArea;
+          startX = refBounds
+            ? Math.min(wa.x + wa.width - 360, Math.max(wa.x + 12, refBounds.x + refBounds.width - 370))
+            : wa.x + wa.width - 370;
+          startY = refBounds
+            ? Math.max(wa.y + 12, refBounds.y + 84)
+            : wa.y + 84;
+        } catch {
+          // ignore
+        }
       }
+
       readyTimerWin = new BrowserWindow({
         x: Math.round(startX),
         y: Math.round(startY),
-        width: 332,
-        height: 235,
-        useContentSize: true,
+        width: 348,
+        height: 270,
         frame: false,
+        thickFrame: false,
         transparent: true,
+        backgroundColor: '#00000000',
+        autoHideMenuBar: true,
         alwaysOnTop: true,
         skipTaskbar: true,
-        resizable: false,
+        resizable: true,
+        maximizable: false,
+        minimizable: false,
+        fullscreenable: false,
         movable: true,
-        hasShadow: true,
+        hasShadow: false,
+        show: false,
         webPreferences: {
           preload: overlayPreload,
           nodeIntegration: false,
@@ -1617,11 +2105,8 @@ ipcMain.handle('ready-timer-sync-window', async (_event, payload) => {
           sandbox: false,
         },
       });
-      readyTimerWin.setAlwaysOnTop(true, 'screen-saver');
-      readyTimerWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-      readyTimerWin.loadURL(
-        'data:text/html;charset=utf-8,' + encodeURIComponent(buildReadyTimerHtml())
-      );
+      configureFramelessOverlayWindow(readyTimerWin);
+      loadOverlayWindowContent(readyTimerWin, 'ready-timer.html', buildReadyTimerHtml());
       readyTimerWin.webContents.on('did-finish-load', () => {
         readyTimerLoaded = true;
         if (readyTimerWin && !readyTimerWin.isDestroyed() && latestReadyTimerPayload) {
@@ -1629,6 +2114,18 @@ ipcMain.handle('ready-timer-sync-window', async (_event, payload) => {
             kind: 'ready-timer',
             ...latestReadyTimerPayload,
           });
+          readyTimerWin.show();
+          try { readyTimerWin.moveTop(); } catch {}
+        }
+      });
+      setTimeout(() => {
+        if (readyTimerWin && !readyTimerWin.isDestroyed() && !readyTimerWin.isVisible()) {
+          readyTimerWin.show();
+        }
+      }, 450);
+      readyTimerWin.on('blur', () => {
+        if (activeOverlayDrag && activeOverlayDrag.kind === 'ready-timer') {
+          activeOverlayDrag = null;
         }
       });
       readyTimerWin.on('closed', () => {
@@ -1646,6 +2143,10 @@ ipcMain.handle('ready-timer-sync-window', async (_event, payload) => {
         kind: 'ready-timer',
         ...latestReadyTimerPayload,
       });
+      if (!readyTimerWin.isVisible()) {
+        readyTimerWin.show();
+        readyTimerWin.moveTop();
+      }
     }
 
     return { ok: true, external: true };
@@ -1658,15 +2159,13 @@ ipcMain.on('ready-timer-overlay-action', (_event, payload) => {
   const act = payload && (payload.type || payload.action);
   if (!act) return;
   if (act === 'resize-window') {
-    if (readyTimerWin && !readyTimerWin.isDestroyed()) {
-      const w = Math.max(180, Math.min(920, Math.round(payload.width || 320)));
-      const h = Math.max(44, Math.min(640, Math.round(payload.height || 100)));
+    if (readyTimerWin && !readyTimerWin.isDestroyed() && (!activeOverlayDrag || activeOverlayDrag.kind !== 'ready-timer')) {
+      const w = Math.max(196, Math.min(940, Math.round(payload.width || 340)));
+      const h = Math.max(58, Math.min(680, Math.round(payload.height || 120)));
       try {
-        const [curW, curH] = readyTimerWin.getContentSize();
-        if (Math.abs(curW - w) > 2 || Math.abs(curH - h) > 2) {
-          readyTimerWin.setResizable(true);
-          readyTimerWin.setContentSize(w, h);
-          readyTimerWin.setResizable(false);
+        const b = readyTimerWin.getBounds();
+        if (Math.abs(b.width - w) > 2 || Math.abs(b.height - h) > 2) {
+          readyTimerWin.setBounds({ x: b.x, y: b.y, width: w, height: h });
         }
       } catch {
         // ignore
@@ -1683,12 +2182,202 @@ ipcMain.on('ready-timer-overlay-action', (_event, payload) => {
   }
 });
 
+// Синхронизация выносного окна «Условия конкурентов» (в развёрнутом и свёрнутом состоянии) за пределами главного окна
+ipcMain.handle('competitors-sync-window', async (_event, payload) => {
+  try {
+    const { isOpen = false, isDetached = false } = payload || {};
+    latestCompetitorsPayload = { isOpen, isDetached };
+    const overlayPreload = getOverlayPreloadPath();
+    const shouldShowExternal = Boolean(isOpen && isDetached);
+
+    if (!shouldShowExternal) {
+      if (competitorsWin && !competitorsWin.isDestroyed()) {
+        try {
+          const b = competitorsWin.getBounds();
+          lastCompetitorsPos = { x: b.x, y: b.y };
+        } catch {
+          // ignore
+        }
+        competitorsClosingProgrammatically = true;
+        competitorsWin.close();
+      }
+      competitorsWin = null;
+      competitorsLoaded = false;
+      return { ok: true, external: true };
+    }
+
+    if (!competitorsWin || competitorsWin.isDestroyed()) {
+      competitorsLoaded = false;
+      competitorsClosingProgrammatically = false;
+      let startX = 160;
+      let startY = 84;
+      if (lastCompetitorsPos) {
+        const safePos = clampPositionToDisplays(lastCompetitorsPos.x, lastCompetitorsPos.y, 400, 620);
+        startX = safePos.x;
+        startY = safePos.y;
+      } else {
+        try {
+          const refBounds = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getBounds() : null;
+          const wa = refBounds
+            ? screen.getDisplayMatching(refBounds).workArea
+            : screen.getPrimaryDisplay().workArea;
+          startX = refBounds
+            ? Math.min(wa.x + wa.width - 420, Math.max(wa.x + 12, refBounds.x + refBounds.width - 416))
+            : wa.x + wa.width - 416;
+          startY = refBounds
+            ? Math.max(wa.y + 12, refBounds.y + 76)
+            : wa.y + 76;
+        } catch {
+          // ignore
+        }
+      }
+
+      competitorsWin = new BrowserWindow({
+        x: Math.round(startX),
+        y: Math.round(startY),
+        width: 400,
+        height: 620,
+        frame: false,
+        thickFrame: false,
+        transparent: true,
+        backgroundColor: '#00000000',
+        autoHideMenuBar: true,
+        alwaysOnTop: true,
+        skipTaskbar: true,
+        resizable: true,
+        maximizable: false,
+        minimizable: false,
+        fullscreenable: false,
+        movable: true,
+        hasShadow: false,
+        show: false,
+        webPreferences: {
+          preload: overlayPreload,
+          nodeIntegration: false,
+          contextIsolation: true,
+          sandbox: false,
+        },
+      });
+      configureFramelessOverlayWindow(competitorsWin);
+
+      const isDev = process.env.NODE_ENV === 'development' || !app.isPackaged;
+      if (isDev && process.env.VITE_DEV_SERVER_URL) {
+        try {
+          const devUrl = new URL(process.env.VITE_DEV_SERVER_URL);
+          devUrl.searchParams.set('detachedWidget', 'competitors');
+          competitorsWin.loadURL(devUrl.toString()).catch(() => {});
+        } catch {
+          competitorsWin.loadURL('http://localhost:3000/?detachedWidget=competitors').catch(() => {});
+        }
+      } else {
+        const targetIndexPath = startupResolution.indexPath;
+        const fallbackIndexPath = path.join(__dirname, '../dist/index.html');
+        competitorsWin.loadFile(targetIndexPath, { query: { detachedWidget: 'competitors' } }).catch(() => {
+          competitorsWin.loadFile(fallbackIndexPath, { query: { detachedWidget: 'competitors' } }).catch(() => {
+            competitorsWin.loadURL('http://localhost:3000/?detachedWidget=competitors').catch(() => {});
+          });
+        });
+      }
+
+      competitorsWin.webContents.on('did-finish-load', () => {
+        competitorsLoaded = true;
+        if (competitorsWin && !competitorsWin.isDestroyed()) {
+          competitorsWin.show();
+          try { competitorsWin.moveTop(); } catch {}
+        }
+      });
+      setTimeout(() => {
+        if (competitorsWin && !competitorsWin.isDestroyed() && !competitorsWin.isVisible()) {
+          competitorsWin.show();
+        }
+      }, 650);
+
+      competitorsWin.on('blur', () => {
+        if (activeOverlayDrag && activeOverlayDrag.kind === 'competitors') {
+          activeOverlayDrag = null;
+        }
+      });
+
+      competitorsWin.on('closed', () => {
+        const wasProgrammatic = competitorsClosingProgrammatically;
+        competitorsClosingProgrammatically = false;
+        competitorsWin = null;
+        competitorsLoaded = false;
+        if (!wasProgrammatic && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('competitors-action-from-overlay', {
+            type: 'close',
+            action: 'close',
+          });
+        }
+      });
+    } else if (competitorsLoaded) {
+      if (!competitorsWin.isVisible()) {
+        competitorsWin.show();
+        competitorsWin.moveTop();
+      }
+    }
+
+    return { ok: true, external: true };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+});
+
+ipcMain.on('competitors-overlay-action', (event, payload) => {
+  const act = payload && (payload.type || payload.action);
+  if (!act) return;
+
+  if (act === 'resize-window') {
+    if (competitorsWin && !competitorsWin.isDestroyed() && (!activeOverlayDrag || activeOverlayDrag.kind !== 'competitors')) {
+      const w = Math.max(76, Math.min(840, Math.round(payload.width || 400)));
+      const h = Math.max(120, Math.min(860, Math.round(payload.height || 620)));
+      try {
+        const b = competitorsWin.getBounds();
+        if (Math.abs(b.width - w) > 2 || Math.abs(b.height - h) > 2) {
+          competitorsWin.setBounds({ x: b.x, y: b.y, width: w, height: h });
+        }
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
+  if (act === 'state-updated') {
+    const senderId = event.sender.id;
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.id !== senderId) {
+      mainWindow.webContents.send('competitors-action-from-overlay', {
+        type: 'state-updated',
+        action: 'state-updated',
+      });
+    }
+    if (competitorsWin && !competitorsWin.isDestroyed() && competitorsWin.webContents.id !== senderId) {
+      competitorsWin.webContents.send('competitors-action-from-overlay', {
+        type: 'state-updated',
+        action: 'state-updated',
+      });
+    }
+    return;
+  }
+
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('competitors-action-from-overlay', {
+      ...payload,
+      type: act,
+      action: act,
+    });
+  }
+});
+
 ipcMain.handle('get-shell-info', async () => {
+  const resPath = process.resourcesPath || '';
   return {
     execPath: process.execPath,
-    resourcesPath: process.resourcesPath || '',
+    resourcesPath: resPath,
+    appAsarPath: resPath ? path.join(resPath, 'app.asar') : '',
     activeUpdateAsar: startupResolution.activeUpdateAsar || null,
     hasExternalOverlays: true,
+    buildTag: '2.9.0-frameless',
   };
 });
 

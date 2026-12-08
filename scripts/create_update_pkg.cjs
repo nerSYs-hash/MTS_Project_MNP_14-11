@@ -31,6 +31,17 @@ const KEEP_GUIDE_IMAGES = new Set([
   'image_0a8a545d.png',
   'image_21192a47.png',
   'image_ea38357d.png',
+  // Логотипы операторов-конкурентов (Условия конкурентов MNP)
+  'yandex_fd465318.png',
+  'alfa_95cab5a9.png',
+  'vtb_568bcaad.png',
+  'tbank_e7c71178.png',
+  'sber_5ccd6b70.png',
+  'yota_98daa4bd.png',
+  't2_2f16c63a.png',
+  'megafon_75712b30.png',
+  'gazprombank_f55d9d76.png',
+  'beeline_a83f0c98.png',
 ]);
 
 if (fs.existsSync(distDir)) {

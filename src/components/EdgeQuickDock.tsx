@@ -52,6 +52,7 @@ export interface EdgeQuickDockProps {
   onOpenBook?: () => void;
   onOpenKalka?: () => void;
   onOpenReadyTimer?: () => void;
+  onOpenCompetitors?: () => void;
   animationMode?: PearlAnimationMode;
   showBookIcon?: boolean;
 }
@@ -60,6 +61,7 @@ export const EdgeQuickDock: React.FC<EdgeQuickDockProps> = ({
   onOpenBook,
   onOpenKalka,
   onOpenReadyTimer,
+  onOpenCompetitors,
   animationMode = 'auto',
   showBookIcon = false,
 }) => {
@@ -72,6 +74,7 @@ export const EdgeQuickDock: React.FC<EdgeQuickDockProps> = ({
   const [isBookActivePulse, setIsBookActivePulse] = useState(false);
   const [isKalkaActivePulse, setIsKalkaActivePulse] = useState(false);
   const [isTimerActivePulse, setIsTimerActivePulse] = useState(false);
+  const [isCompetitorsActivePulse, setIsCompetitorsActivePulse] = useState(false);
 
   // Ссылки на DOM-узлы для 60fps физической анимации без лишних ререндеров
   const mainBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -2154,17 +2157,19 @@ export const EdgeQuickDock: React.FC<EdgeQuickDockProps> = ({
         </svg>
       </div>
 
-      {/* СЛОЙ 2 (z-10 / z-25 при проходе спереди): 4 жемчужных 3D-шарика (1: + / Книга в Dev, 2: Калька, 3: Таймер Ready, 4: +) */}
+      {/* СЛОЙ 2 (z-10 / z-25 при проходе спереди): 4 жемчужных 3D-шарика (1: + / Книга в Dev, 2: Калька, 3: Таймер Ready, 4: Условия конкурентов MNP) */}
       {[0, 1, 2, 3].map((index) => {
         const isBookSphere = index === 0 && Boolean(showBookIcon);
         const isKalkaSphere = index === 1;
         const isTimerSphere = index === 2;
+        const isCompetitorsSphere = index === 3 && Boolean(onOpenCompetitors);
         const hideIcon = isIdleShowActive || isMovingFast;
 
         const isPulsingSphere =
           (isBookSphere && isBookActivePulse) ||
           (isKalkaSphere && isKalkaActivePulse) ||
-          (isTimerSphere && isTimerActivePulse);
+          (isTimerSphere && isTimerActivePulse) ||
+          (isCompetitorsSphere && isCompetitorsActivePulse);
 
         const sphereTitle = isBookSphere
           ? 'Статистика группы'
@@ -2172,6 +2177,8 @@ export const EdgeQuickDock: React.FC<EdgeQuickDockProps> = ({
           ? 'Калька'
           : isTimerSphere
           ? 'Таймер Ready'
+          : isCompetitorsSphere
+          ? 'Условия конкурентов (MNP)'
           : 'Быстрое действие';
 
         return (
@@ -2210,6 +2217,15 @@ export const EdgeQuickDock: React.FC<EdgeQuickDockProps> = ({
                 setIsTimerActivePulse(true);
                 setTimeout(() => setIsTimerActivePulse(false), 420);
                 onOpenReadyTimer?.();
+                return;
+              }
+
+              if (isCompetitorsSphere) {
+                const d = p.droplets[3];
+                d.scale = 1.24;
+                setIsCompetitorsActivePulse(true);
+                setTimeout(() => setIsCompetitorsActivePulse(false), 420);
+                onOpenCompetitors?.();
                 return;
               }
 
@@ -2371,6 +2387,50 @@ export const EdgeQuickDock: React.FC<EdgeQuickDockProps> = ({
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
+                  </svg>
+                </span>
+              ) : isCompetitorsSphere ? (
+                <span className="flex items-center justify-center transition-transform duration-300 ease-out group-hover:scale-112 group-hover:-translate-y-0.5">
+                  {/* Значок «Условия конкурентов MNP»: карточки сравнения тарифов с фирменным акцентом */}
+                  <svg
+                    viewBox="0 0 24 24"
+                    className="w-[17px] h-[17px] overflow-visible"
+                    fill="none"
+                    xmlns="http://www.w3.org/2000/svg"
+                  >
+                    <rect
+                      x="3"
+                      y="4.2"
+                      width="8.2"
+                      height="15.6"
+                      rx="2.3"
+                      fill="rgba(255, 255, 255, 0.85)"
+                      stroke="#56606B"
+                      strokeWidth="1.6"
+                    />
+                    <rect
+                      x="12.8"
+                      y="4.2"
+                      width="8.2"
+                      height="15.6"
+                      rx="2.3"
+                      fill="rgba(255, 255, 255, 0.85)"
+                      stroke="#0077FF"
+                      strokeWidth="1.6"
+                    />
+                    <path
+                      d="M5.4 8.4H8.8M5.4 11.7H8.2M5.4 15.0H7.6"
+                      stroke="#6E7A87"
+                      strokeWidth="1.35"
+                      strokeLinecap="round"
+                    />
+                    <path
+                      d="M15.2 8.4H18.6M15.2 11.7H18.0"
+                      stroke="#0077FF"
+                      strokeWidth="1.35"
+                      strokeLinecap="round"
+                    />
+                    <circle cx="16.9" cy="15.3" r="1.5" fill="#E30613" />
                   </svg>
                 </span>
               ) : (

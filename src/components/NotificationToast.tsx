@@ -36,6 +36,68 @@ interface NotificationToastContainerProps {
   enabled?: boolean;
 }
 
+export interface NotificationHistoryEntry {
+  id: string;
+  kind: NonNullable<ToastItem['kind']>;
+  title: string;
+  phone: string;
+  subtitle?: string;
+  badgeText?: string;
+  timestamp: number;
+  read: boolean;
+}
+
+const STORAGE_NOTIFICATION_HISTORY_KEY = 'mts_notification_history_v1';
+
+export function loadNotificationHistory(): NotificationHistoryEntry[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_NOTIFICATION_HISTORY_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+function saveNotificationHistory(list: NotificationHistoryEntry[]) {
+  try {
+    localStorage.setItem(STORAGE_NOTIFICATION_HISTORY_KEY, JSON.stringify(list.slice(0, 60)));
+    window.setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('mts-notification-history-updated'));
+    }, 0);
+  } catch {
+    // ignore
+  }
+}
+
+export function appendToNotificationHistory(item: ToastItem) {
+  const prev = loadNotificationHistory();
+  const entry: NotificationHistoryEntry = {
+    id: item.id || `notif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    kind: item.kind || 'call_reminder',
+    title: item.title || '',
+    phone: item.phone || '',
+    subtitle: item.subtitle,
+    badgeText: item.badgeText,
+    timestamp: item.timestamp || Date.now(),
+    read: false,
+  };
+  saveNotificationHistory([entry, ...prev.filter((x) => x.id !== entry.id)]);
+}
+
+export function markAllNotificationsAsRead() {
+  const prev = loadNotificationHistory();
+  if (!prev.some((x) => !x.read)) return;
+  saveNotificationHistory(prev.map((x) => ({ ...x, read: true })));
+}
+
+export function clearNotificationHistory() {
+  saveNotificationHistory([]);
+}
+
 export const NotificationToastContainer: React.FC<NotificationToastContainerProps> = ({
   position = 'top-right',
   enabled = true,
@@ -82,6 +144,9 @@ export const NotificationToastContainer: React.FC<NotificationToastContainerProp
       const detail = customEvent.detail;
       const isCallReminder = !detail.kind || detail.kind === 'call_reminder';
 
+      const newId = detail.id || String(Date.now() + Math.random());
+      appendToNotificationHistory({ ...detail, id: newId });
+
       if (isCallReminder && !enabled) return;
 
       const targetPos: PushNotificationPosition =
@@ -89,7 +154,6 @@ export const NotificationToastContainer: React.FC<NotificationToastContainerProp
 
       setActivePosition(targetPos);
 
-      const newId = detail.id || String(Date.now() + Math.random());
       const newToast: ToastWithAnimation = {
         ...detail,
         id: newId,

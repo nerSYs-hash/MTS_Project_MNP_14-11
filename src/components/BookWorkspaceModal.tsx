@@ -18,11 +18,9 @@ import {
   ArrowUpRight,
   ArrowDownLeft,
   RotateCcw,
-  FolderOpen,
   Copy,
   ChevronDown,
   HelpCircle,
-  Wrench,
 } from 'lucide-react';
 import { ShiftHistoryRecord, ShiftStats } from '../types';
 import { INITIAL_SHIFT_HISTORY } from '../utils/storage';
@@ -4170,22 +4168,37 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
 
                     {/* 2. Сетевой путь к общей папке статистики (в такой же карточке по линейке) */}
                     <div className="p-4 rounded-2xl bg-[#F8F9FB] border border-[#EBECEF] space-y-3">
-                      <div className="flex items-center justify-between gap-3">
-                        <div className="flex items-center gap-1.5 relative group">
-                          <label className="block text-[13px] font-bold text-[#1D2023] leading-snug">
-                            Путь к общей папке статистики
-                          </label>
-                          <span
-                            tabIndex={0}
-                            className="text-[#8C95A0] hover:text-[#1D2023] cursor-help inline-flex items-center focus:outline-none transition-colors"
-                            aria-label="Подсказка"
-                          >
-                            <HelpCircle className="w-4 h-4 stroke-[1.75]" />
-                          </span>
-                          <div className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-2 z-30 w-80 p-3 rounded-2xl bg-[#1D2023] text-white text-[11px] font-normal leading-relaxed shadow-xl">
-                            Впишите сюда сетевой путь к общей папке (например, вашей или ВС / РГ). Нажмите «Подключить» ниже — путь автоматически скопируется в буфер обмена, вставьте его (Ctrl+V) в открывшемся окне Windows и выберите папку 1 раз.
-                          </div>
+                      <div className="flex items-center gap-1.5 relative group">
+                        <label className="block text-[13px] font-bold text-[#1D2023] leading-snug">
+                          Путь к общей папке статистики
+                        </label>
+                        <span
+                          tabIndex={0}
+                          className="text-[#8C95A0] hover:text-[#1D2023] cursor-help inline-flex items-center focus:outline-none transition-colors"
+                          aria-label="Подсказка"
+                        >
+                          <HelpCircle className="w-4 h-4 stroke-[1.75]" />
+                        </span>
+                        <div className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-2 z-30 w-80 p-3 rounded-2xl bg-[#1D2023] text-white text-[11px] font-normal leading-relaxed shadow-xl">
+                          Впишите сюда сетевой путь к общей папке (например, вашей или ВС / РГ). Нажмите «Подключить» ниже — путь автоматически скопируется в буфер обмена, вставьте его (Ctrl+V) в открывшемся окне Windows и выберите папку 1 раз.
                         </div>
+                      </div>
+
+                      <div className="relative">
+                        <input
+                          type="text"
+                          value={urmConfig.networkFolderPath}
+                          onChange={(e) => {
+                            const next: UrmSyncConfig = {
+                              ...urmConfig,
+                              networkFolderPath: e.target.value,
+                            };
+                            setUrmConfig(next);
+                            saveUrmSyncConfig(next);
+                          }}
+                          placeholder="\\msk.mts.ru\MSK\User\Folders\Homes\...\MSK_Stats"
+                          className="w-full h-10 pl-3.5 pr-10 rounded-xl bg-white border border-[#D5D8DD] focus:border-[#0077FF] focus:ring-1 focus:ring-[#0077FF]/30 text-xs font-semibold text-[#1D2023] placeholder:text-[#8C95A0] focus:outline-none transition-all font-mts-compact"
+                        />
                         <button
                           type="button"
                           onClick={() => {
@@ -4195,27 +4208,17 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                               setTimeout(() => setCopiedPathToast(false), 1800);
                             }
                           }}
-                          className="h-7 px-2.5 rounded-lg bg-white hover:bg-[#EBECEF] border border-[#E4E7EC] text-[11px] font-semibold text-[#1D2023] flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                          title={copiedPathToast ? 'Скопировано' : 'Скопировать путь'}
+                          aria-label={copiedPathToast ? 'Скопировано' : 'Скопировать путь'}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg bg-[#F4F5F7] hover:bg-[#E4E7EC] text-[#626C77] hover:text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer"
                         >
-                          <Copy className="w-3 h-3 text-[#626C77]" />
-                          <span>{copiedPathToast ? 'Скопировано' : 'Скопировать путь'}</span>
+                          {copiedPathToast ? (
+                            <Check className="w-3.5 h-3.5 text-[#00B956]" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
                         </button>
                       </div>
-
-                      <input
-                        type="text"
-                        value={urmConfig.networkFolderPath}
-                        onChange={(e) => {
-                          const next: UrmSyncConfig = {
-                            ...urmConfig,
-                            networkFolderPath: e.target.value,
-                          };
-                          setUrmConfig(next);
-                          saveUrmSyncConfig(next);
-                        }}
-                        placeholder="\\msk.mts.ru\MSK\User\Folders\Homes\...\MSK_Stats"
-                        className="w-full h-10 px-3.5 rounded-xl bg-white border border-[#D5D8DD] focus:border-[#0077FF] focus:ring-1 focus:ring-[#0077FF]/30 text-xs font-semibold text-[#1D2023] placeholder:text-[#8C95A0] focus:outline-none transition-all font-mts-compact"
-                      />
 
                       {/* Кнопки Подключить и Проверить строго одного размера и толщины */}
                       <div className="flex flex-wrap items-center gap-2.5">
@@ -4237,9 +4240,8 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                               setSyncErrorMessage(res.error);
                             }
                           }}
-                          className="h-9 px-4 rounded-xl bg-[#1D2023] hover:bg-[#2F343A] text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                          className="h-9 px-4 rounded-xl bg-[#1D2023] hover:bg-[#2F343A] text-white text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
                         >
-                          <FolderOpen className="w-3.5 h-3.5 stroke-[2]" />
                           <span>Подключить</span>
                         </button>
 
@@ -4286,10 +4288,9 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                               setSyncErrorMessage(res.error || 'Ошибка отправки в папку');
                             }
                           }}
-                          className="h-9 px-4 rounded-xl bg-white hover:bg-[#EBECEF] border border-[#E4E7EC] text-[#1D2023] text-xs font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                          className="h-9 px-4 rounded-xl bg-white hover:bg-[#EBECEF] border border-[#E4E7EC] text-[#1D2023] text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
                         >
-                          <Wrench className={`w-3.5 h-3.5 stroke-[2] ${isSyncingNow ? 'animate-spin' : ''}`} />
-                          <span>Проверить</span>
+                          <span>{isSyncingNow ? 'Проверка...' : 'Проверить'}</span>
                         </button>
                       </div>
 
