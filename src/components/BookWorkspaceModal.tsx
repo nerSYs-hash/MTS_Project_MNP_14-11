@@ -18,14 +18,14 @@ import {
   ArrowUpRight,
   ArrowDownLeft,
   RotateCcw,
-  Copy,
   ChevronDown,
-  HelpCircle,
+  AlertTriangle,
 } from 'lucide-react';
 import { ShiftHistoryRecord, ShiftStats } from '../types';
 import { INITIAL_SHIFT_HISTORY } from '../utils/storage';
 import {
   UrmSyncConfig,
+  UrmUserRole,
   UrmEmployeeStatPackage,
   GroupKpiTargetsConfig,
   loadUrmSyncConfig,
@@ -33,12 +33,22 @@ import {
   loadGroupKpiTargets,
   saveGroupKpiTargets,
   detectOsUsername,
-  pickAndConnectUrmFolder,
-  getDirectoryHandleFromIdb,
-  pushEmployeeStatsToUrmFolder,
   fetchAllDepartmentStatsFromUrmFolder,
+  publishOrgConfigToNetworkFolder,
+  pullOrgConfigFromNetworkFolder,
   hasNativeUrmIpcBridge,
   formatSecondsToHms,
+  getMoscowDateIso,
+  formatIsoToRuDate,
+  recordDateToMoscowIso,
+  shouldMaskShiftRecord,
+  maskPhoneForAntifraud,
+  maskLinkForAntifraud,
+  deleteEmployeeRecordInUrmFolder,
+  OrgAccountRecord,
+  loadOrgAccountsFromStorage,
+  buildGroupHierarchyOptions,
+  matchesGroupHierarchyFilter,
 } from '../utils/urmStatSync';
 
 interface BookWorkspaceModalProps {
@@ -46,12 +56,13 @@ interface BookWorkspaceModalProps {
   onClose: () => void;
   records?: ShiftHistoryRecord[];
   stats?: ShiftStats;
+  isSupervisorReader?: boolean;
+  currentRole?: UrmUserRole;
   onDeleteRecord?: (id: string) => void;
   onReturnSharedLeadToQueue?: (record: ShiftHistoryRecord) => void;
 }
 
 type FilterQuickPreset = 'today' | 'yesterday' | 'week' | 'month' | 'custom';
-type OptionsTab = 'columns' | 'params';
 type ColumnId =
   | 'date'
   | 'time'
@@ -391,19 +402,19 @@ const CHART_METRICS: {
     id: 'auto',
     label: 'Автоответчик',
     shortLabel: 'Авто',
-    color: '#8B5CF6',
-    glowColor: 'rgba(139, 92, 246, 0.35)',
-    dotColor: '#8B5CF6',
-    badgeBg: 'bg-purple-50 text-purple-600',
+    color: '#6366F1',
+    glowColor: 'rgba(99, 102, 241, 0.35)',
+    dotColor: '#6366F1',
+    badgeBg: 'bg-indigo-50 text-indigo-600',
   },
   {
     id: 'refused',
     label: 'Отказы',
-    shortLabel: 'Отказы',
-    color: '#FF0032',
-    glowColor: 'rgba(255, 0, 50, 0.35)',
-    dotColor: '#FF0032',
-    badgeBg: 'bg-rose-50 text-[#FF0032]',
+    shortLabel: 'Отказ',
+    color: '#E30613',
+    glowColor: 'rgba(227, 6, 19, 0.35)',
+    dotColor: '#E30613',
+    badgeBg: 'bg-rose-50 text-[#E30613]',
   },
   {
     id: 'unreachable',
@@ -628,6 +639,8 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
   onClose,
   records = INITIAL_SHIFT_HISTORY,
   stats,
+  isSupervisorReader: isSupervisorReaderProp,
+  currentRole: _currentRole,
   onDeleteRecord,
   onReturnSharedLeadToQueue,
 }) => {
@@ -637,28 +650,41 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
   const [isTableDropdownOpen, setIsTableDropdownOpen] = useState(false);
   const [copiedRowId, setCopiedRowId] = useState<string | null>(null);
   const [copiedPhoneId, setCopiedPhoneId] = useState<string | null>(null);
+  const [moscowTodayIso, setMoscowTodayIso] = useState<string>(() => getMoscowDateIso());
+  const [pendingDeleteRow, setPendingDeleteRow] = useState<ShiftHistoryRecord | null>(null);
+  const [isDeletingRow, setIsDeletingRow] = useState<boolean>(false);
 
   // Чистое переключение «Таблица / График» на весь экран (без жирной черной полосы)
   const [mainView, setMainView] = useState<MainWorkspaceView>('table');
 
   // Бесконтактная передача и сбор статистики группы (общая папка)
-  const [urmConfig, setUrmConfig] = useState<UrmSyncConfig>(() => {
-    const cfg = loadUrmSyncConfig();
-    if (!cfg.isSupervisorReader) {
-      const updated = { ...cfg, isSupervisorReader: true };
-      saveUrmSyncConfig(updated);
-      return updated;
-    }
-    return cfg;
-  });
+  const [urmConfig, setUrmConfig] = useState<UrmSyncConfig>(() => loadUrmSyncConfig());
+  const effectiveIsSupervisor =
+    isSupervisorReaderProp !== undefined
+      ? isSupervisorReaderProp
+      : urmConfig.isSupervisorReader === true;
+  const prevEffectiveSupervisorRef = useRef<boolean>(effectiveIsSupervisor);
   const [dataScope, setDataScope] = useState<DataScopeMode>(() =>
-    loadUrmSyncConfig().isSupervisorReader ? 'department' : 'own'
+    (isSupervisorReaderProp ?? loadUrmSyncConfig().isSupervisorReader) ? 'department' : 'own'
   );
+  const [groupTableMode, setGroupTableMode] = useState<GroupTableMode>('daily_summary');
+  const dataScopeRef = useRef<DataScopeMode>(dataScope);
+  const groupTableModeRef = useRef<GroupTableMode>(groupTableMode);
+  dataScopeRef.current = dataScope;
+  groupTableModeRef.current = groupTableMode;
+
+  const isForbiddenGroupLog =
+    !effectiveIsSupervisor && dataScope === 'department' && groupTableMode === 'log';
+  const effectiveDataScope: DataScopeMode = isForbiddenGroupLog ? 'own' : dataScope;
+  const effectiveGroupTableMode: GroupTableMode =
+    !effectiveIsSupervisor && groupTableMode === 'log' ? 'daily_summary' : groupTableMode;
   const [departmentPackages, setDepartmentPackages] = useState<UrmEmployeeStatPackage[]>([]);
   const [departmentRecords, setDepartmentRecords] = useState<ShiftHistoryRecord[]>([]);
   const [selectedOperatorFilter, setSelectedOperatorFilter] = useState<string>('all');
   const [selectedGroupFilter, setSelectedGroupFilter] = useState<string>('all');
-  const [groupTableMode, setGroupTableMode] = useState<GroupTableMode>('daily_summary');
+  const [orgAccounts, setOrgAccounts] = useState<OrgAccountRecord[]>(() =>
+    loadOrgAccountsFromStorage()
+  );
   const [groupKpiTargets, setGroupKpiTargets] = useState<GroupKpiTargetsConfig>(() =>
     loadGroupKpiTargets()
   );
@@ -670,25 +696,239 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
     'name' | 'saved' | 'planPct' | 'conversion' | 'level'
   >('name');
   const [monthlySortAsc, setMonthlySortAsc] = useState<boolean>(true);
-  const [connectedFolderName, setConnectedFolderName] = useState<string>('');
-  const [syncStatusMessage, setSyncStatusMessage] = useState<string>('');
-  const [syncErrorMessage, setSyncErrorMessage] = useState<string>('');
-  const [isSyncingNow, setIsSyncingNow] = useState<boolean>(false);
   const [lastSyncTimestamp, setLastSyncTimestamp] = useState<number | null>(null);
-  const [copiedPathToast, setCopiedPathToast] = useState<boolean>(false);
+  const [hasUnsavedNormChanges, setHasUnsavedNormChanges] = useState<boolean>(false);
+  const [isSavingNorm, setIsSavingNorm] = useState<boolean>(false);
+  const [justSavedNorm, setJustSavedNorm] = useState<boolean>(false);
+  const [normInputDrafts, setNormInputDrafts] = useState<Record<string, string>>({});
+  const hasUnsavedNormChangesRef = useRef<boolean>(false);
+  const wasOpenRef = useRef<boolean>(false);
+  const orgPublishTimerRef = useRef<number | null>(null);
+  const normSavedTimerRef = useRef<number | null>(null);
 
-  const updateAndSaveGroupKpiTargets = (next: GroupKpiTargetsConfig) => {
+  useEffect(() => {
+    hasUnsavedNormChangesRef.current = hasUnsavedNormChanges;
+  }, [hasUnsavedNormChanges]);
+
+  useEffect(() => {
+    return () => {
+      if (orgPublishTimerRef.current) {
+        window.clearTimeout(orgPublishTimerRef.current);
+      }
+      if (normSavedTimerRef.current) {
+        window.clearTimeout(normSavedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const updateNormTargetsDraft = (next: GroupKpiTargetsConfig) => {
     setGroupKpiTargets(next);
-    saveGroupKpiTargets(next);
+    setHasUnsavedNormChanges(true);
+    setJustSavedNorm(false);
+    if (normSavedTimerRef.current) {
+      window.clearTimeout(normSavedTimerRef.current);
+      normSavedTimerRef.current = null;
+    }
+  };
+
+  const getNormNumericInputValue = (draftKey: string, numericVal: number): string => {
+    return normInputDrafts[draftKey] !== undefined
+      ? normInputDrafts[draftKey]
+      : String(numericVal);
+  };
+
+  const handleNormThresholdChange = (
+    section: 'regular' | 'trainee',
+    field: 'tolerance' | 'target' | 'aggression',
+    rawValue: string
+  ) => {
+    let cleaned = rawValue.replace(/\D/g, '').replace(/^0+(?=\d)/, '');
+    if (cleaned !== '' && Number(cleaned) > 100) {
+      cleaned = '100';
+    }
+    const draftKey = `${section}:${field}`;
+    setNormInputDrafts((prev) => ({ ...prev, [draftKey]: cleaned }));
+
+    if (cleaned === '') {
+      setHasUnsavedNormChanges(true);
+      setJustSavedNorm(false);
+      return;
+    }
+
+    const numericVal = Math.max(0, Math.min(100, Number(cleaned)));
+    updateNormTargetsDraft({
+      ...groupKpiTargets,
+      [section]: {
+        ...groupKpiTargets[section],
+        [field]: numericVal,
+      },
+    });
+  };
+
+  const handleNormThresholdBlur = (
+    section: 'regular' | 'trainee',
+    field: 'tolerance' | 'target' | 'aggression'
+  ) => {
+    const draftKey = `${section}:${field}`;
+    const draftVal = normInputDrafts[draftKey];
+    setNormInputDrafts((prev) => {
+      if (!(draftKey in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[draftKey];
+      return copy;
+    });
+    if (draftVal === '') {
+      updateNormTargetsDraft({
+        ...groupKpiTargets,
+        [section]: {
+          ...groupKpiTargets[section],
+          [field]: 0,
+        },
+      });
+    }
+  };
+
+  const handleNormPlanChange = (
+    empKey: string,
+    currentOverride: { monthlyPlan: number; isTrainee: boolean },
+    rawValue: string
+  ) => {
+    const cleaned = rawValue.replace(/\D/g, '').replace(/^0+(?=\d)/, '');
+    const draftKey = `plan:${empKey}`;
+    setNormInputDrafts((prev) => ({ ...prev, [draftKey]: cleaned }));
+
+    if (cleaned === '' || cleaned === '0') {
+      setHasUnsavedNormChanges(true);
+      setJustSavedNorm(false);
+      return;
+    }
+
+    const nextPlan = Math.max(1, Number(cleaned));
+    updateNormTargetsDraft({
+      ...groupKpiTargets,
+      employees: {
+        ...groupKpiTargets.employees,
+        [empKey]: {
+          ...currentOverride,
+          monthlyPlan: nextPlan,
+        },
+      },
+    });
+  };
+
+  const handleNormPlanBlur = (
+    empKey: string,
+    currentOverride: { monthlyPlan: number; isTrainee: boolean }
+  ) => {
+    const draftKey = `plan:${empKey}`;
+    const draftVal = normInputDrafts[draftKey];
+    setNormInputDrafts((prev) => {
+      if (!(draftKey in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[draftKey];
+      return copy;
+    });
+    if (draftVal === '' || draftVal === '0') {
+      updateNormTargetsDraft({
+        ...groupKpiTargets,
+        employees: {
+          ...groupKpiTargets.employees,
+          [empKey]: {
+            ...currentOverride,
+            monthlyPlan: 1,
+          },
+        },
+      });
+    }
+  };
+
+  const handleSaveAndPublishNormTargets = async () => {
+    if (!effectiveIsSupervisor || isSavingNorm) return;
+
+    const finalized: GroupKpiTargetsConfig = {
+      ...groupKpiTargets,
+      regular: { ...groupKpiTargets.regular },
+      trainee: { ...groupKpiTargets.trainee },
+      employees: { ...groupKpiTargets.employees },
+    };
+
+    (['regular', 'trainee'] as const).forEach((sec) => {
+      (['tolerance', 'target', 'aggression'] as const).forEach((fld) => {
+        const draft = normInputDrafts[`${sec}:${fld}`];
+        if (draft !== undefined) {
+          finalized[sec][fld] = draft === '' ? 0 : Math.max(0, Math.min(100, Number(draft)));
+        }
+      });
+    });
+
+    Object.keys(normInputDrafts).forEach((key) => {
+      if (key.startsWith('plan:')) {
+        const empKey = key.slice(5);
+        const draft = normInputDrafts[key];
+        const existing = finalized.employees[empKey];
+        if (existing) {
+          finalized.employees[empKey] = {
+            ...existing,
+            monthlyPlan: draft === '' || draft === '0' ? 1 : Math.max(1, Number(draft)),
+          };
+        }
+      }
+    });
+
+    setNormInputDrafts({});
+    setGroupKpiTargets(finalized);
+    saveGroupKpiTargets(finalized);
+
     if (urmConfig.operatorId) {
       try {
         const key = `mts_user_personal_prefs_v1_${urmConfig.operatorId.trim().toLowerCase()}`;
         const existing = JSON.parse(localStorage.getItem(key) || '{}');
-        existing['mts_group_kpi_targets_v1'] = JSON.stringify(next);
+        existing['mts_group_kpi_targets_v1'] = JSON.stringify(finalized);
         localStorage.setItem(key, JSON.stringify(existing));
       } catch {
         // ignore
       }
+    }
+
+    setIsSavingNorm(true);
+    setJustSavedNorm(false);
+    if (normSavedTimerRef.current) {
+      window.clearTimeout(normSavedTimerRef.current);
+      normSavedTimerRef.current = null;
+    }
+    try {
+      const author =
+        urmConfig.operatorName?.trim() ||
+        urmConfig.groupLeaderName?.trim() ||
+        urmConfig.operatorId?.trim() ||
+        'Руководитель';
+      const res = await publishOrgConfigToNetworkFolder(author);
+      setHasUnsavedNormChanges(false);
+      hasUnsavedNormChangesRef.current = false;
+      setJustSavedNorm(true);
+      normSavedTimerRef.current = window.setTimeout(() => {
+        setJustSavedNorm(false);
+        normSavedTimerRef.current = null;
+      }, 2000);
+
+      if (res.ok) {
+        window.dispatchEvent(
+          new CustomEvent('mts-inapp-toast', {
+            detail: {
+              id: `norm_saved_${Date.now()}`,
+              kind: 'info',
+              phone: 'Статистика и КПЭ',
+              badgeText: 'Норма КПЭ',
+              title: 'Планы КПЭ сохранены',
+              subtitle: `Обновил: ${author}`,
+              autoDismissMs: 4500,
+              timestamp: Date.now(),
+            },
+          })
+        );
+      }
+    } finally {
+      setIsSavingNorm(false);
     }
   };
 
@@ -708,63 +948,131 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
         return next;
       });
     });
-    getDirectoryHandleFromIdb().then((handle) => {
-      if (active && handle?.name) {
-        setConnectedFolderName(handle.name);
-      }
-    });
     return () => {
       active = false;
     };
   }, []);
 
-  // Синхронизируем urmConfig и цели группы с активным профилем при каждом открытии окна
+  // Синхронизируем urmConfig и цели группы с активным профилем и сетью, НЕ сбрасывая открытую таблицу при фоновых обновлениях
   useEffect(() => {
-    if (isOpen) {
+    let active = true;
+    const justOpened = isOpen && !wasOpenRef.current;
+    wasOpenRef.current = isOpen;
+
+    if (justOpened) {
       const cfg = loadUrmSyncConfig();
       setUrmConfig(cfg);
-      setGroupKpiTargets(loadGroupKpiTargets());
-      if (cfg.isSupervisorReader) {
-        setDataScope('department');
+      setOrgAccounts(loadOrgAccountsFromStorage());
+      if (!hasUnsavedNormChangesRef.current) {
+        setGroupKpiTargets(loadGroupKpiTargets());
+        setNormInputDrafts({});
       }
+      setDataScope(cfg.isSupervisorReader ? 'department' : 'own');
+      setJustSavedNorm(false);
+
+      pullOrgConfigFromNetworkFolder()
+        .then((res) => {
+          if (!active) return;
+          if (res.ok && res.updated) {
+            const refreshedCfg = loadUrmSyncConfig();
+            setUrmConfig(refreshedCfg);
+            setOrgAccounts(loadOrgAccountsFromStorage());
+            if (!hasUnsavedNormChangesRef.current) {
+              setGroupKpiTargets(loadGroupKpiTargets());
+            }
+          }
+        })
+        .catch(() => {});
     }
+
+    const handleOrgSync = () => {
+      if (!active) return;
+      const refreshedCfg = loadUrmSyncConfig();
+      setUrmConfig(refreshedCfg);
+      setOrgAccounts(loadOrgAccountsFromStorage());
+      if (!hasUnsavedNormChangesRef.current || !refreshedCfg.isSupervisorReader) {
+        setGroupKpiTargets(loadGroupKpiTargets());
+      }
+      if (!refreshedCfg.isSupervisorReader) {
+        if (dataScopeRef.current === 'department' && groupTableModeRef.current === 'log') {
+          setDataScope('own');
+          setGroupTableMode('daily_summary');
+          setSelectedGroupFilter('all');
+          setSelectedOperatorFilter('all');
+        }
+        setIsTableDropdownOpen(false);
+        setPendingDeleteRow(null);
+        setHasUnsavedNormChanges(false);
+        hasUnsavedNormChangesRef.current = false;
+        setNormInputDrafts({});
+        setJustSavedNorm(false);
+      }
+    };
+    window.addEventListener('mts-org-config-updated', handleOrgSync);
+    window.addEventListener('mts-urm-sync-config-changed', handleOrgSync);
+    window.addEventListener('storage', handleOrgSync);
+
+    return () => {
+      active = false;
+      window.removeEventListener('mts-org-config-updated', handleOrgSync);
+      window.removeEventListener('mts-urm-sync-config-changed', handleOrgSync);
+      window.removeEventListener('storage', handleOrgSync);
+    };
   }, [isOpen]);
 
   const refreshDepartmentFolderStats = useCallback(
     async (customCfg?: UrmSyncConfig) => {
       const cfg = customCfg || urmConfig;
-      setIsSyncingNow(true);
-      setSyncErrorMessage('');
       try {
         const res = await fetchAllDepartmentStatsFromUrmFolder(cfg);
         if (res.ok) {
           setDepartmentPackages(res.packages);
           setDepartmentRecords(res.allRecords);
           setLastSyncTimestamp(res.timestamp);
-          setSyncStatusMessage(
-            `Обновлено в ${new Date(res.timestamp).toLocaleTimeString('ru-RU')}`
-          );
-        } else if (res.error) {
-          setSyncErrorMessage(res.error);
         }
-      } finally {
-        setIsSyncingNow(false);
+      } catch {
+        // ignore
       }
     },
     [urmConfig]
   );
 
+  // Мгновенная реакция на повышение (Эксперт -> РГ/ВС) и понижение (РГ/ВС -> Эксперт), даже когда окно уже открыто
+  useEffect(() => {
+    const wasSupervisor = prevEffectiveSupervisorRef.current;
+    prevEffectiveSupervisorRef.current = effectiveIsSupervisor;
+
+    if (wasSupervisor && !effectiveIsSupervisor) {
+      if (dataScopeRef.current === 'department' && groupTableModeRef.current === 'log') {
+        setDataScope('own');
+        setGroupTableMode('daily_summary');
+        setSelectedGroupFilter('all');
+        setSelectedOperatorFilter('all');
+      }
+      setIsTableDropdownOpen(false);
+      setPendingDeleteRow(null);
+      setHasUnsavedNormChanges(false);
+      hasUnsavedNormChangesRef.current = false;
+      setNormInputDrafts({});
+      setJustSavedNorm(false);
+    } else if (!wasSupervisor && effectiveIsSupervisor) {
+      if (isOpen) {
+        refreshDepartmentFolderStats(loadUrmSyncConfig());
+      }
+    }
+  }, [effectiveIsSupervisor, isOpen, refreshDepartmentFolderStats]);
+
   // Автообновление сводки отдела каждые 15 секунд, когда открыто окно у руководителя (Рустам / РГ)
   useEffect(() => {
     if (!isOpen) return;
-    if (urmConfig.isSupervisorReader || dataScope === 'department') {
+    if (effectiveIsSupervisor || effectiveDataScope === 'department') {
       refreshDepartmentFolderStats();
       const timer = window.setInterval(() => {
         refreshDepartmentFolderStats();
       }, 15000);
       return () => window.clearInterval(timer);
     }
-  }, [isOpen, urmConfig.isSupervisorReader, dataScope, refreshDepartmentFolderStats]);
+  }, [isOpen, effectiveIsSupervisor, effectiveDataScope, refreshDepartmentFolderStats]);
 
   // Капсульный режим графика: все типы слоями или выбранный показатель отдельно
   const [equalizerStacked, setEqualizerStacked] = useState<boolean>(true);
@@ -805,17 +1113,28 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
     };
   }, [isOpen]);
 
-  // Состояния внутри графика (Период, Показатель, Выбранная точка, Наведённый сегмент)
+  // Состояния внутри графика (Период, Показатель, Слои, Наведённый столбец)
   const [chartPeriod, setChartPeriod] = useState<ChartPeriod>('day');
   const [activeMetric, setActiveMetric] = useState<ChartMetricId>('saved');
-  const [hoveredPointIdx, setHoveredPointIdx] = useState<number | null>(2);
-  const [hoveredBarSegment, setHoveredBarSegment] = useState<{
-    slotIdx: number;
-    key: string;
-    label: string;
-    count: number;
-    color: string;
-  } | null>(null);
+  const [hoveredPointIdx, setHoveredPointIdx] = useState<number | null>(null);
+  const [hoveredBarSlotIdx, setHoveredBarSlotIdx] = useState<number | null>(null);
+  const [hoveredChartCategory, setHoveredChartCategory] = useState<
+    'mnp' | 'callback' | 'auto' | 'unreachable' | 'refused' | null
+  >(null);
+  const [hoveredBarCapsuleKey, setHoveredBarCapsuleKey] = useState<string | null>(null);
+  const [visibleChartLayers, setVisibleChartLayers] = useState<{
+    mnp: boolean;
+    callback: boolean;
+    auto: boolean;
+    unreachable: boolean;
+    refused: boolean;
+  }>({
+    mnp: true,
+    callback: true,
+    auto: true,
+    unreachable: true,
+    refused: true,
+  });
   const [hoveredDonutSegment, setHoveredDonutSegment] = useState<{
     key: string;
     label: string;
@@ -915,17 +1234,39 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
   const [tempEndDate, setTempEndDate] = useState<Date>(() => startOfDay(new Date()));
   const [isSelectingEnd, setIsSelectingEnd] = useState<boolean>(false);
 
-  // При открытии окна синхронизируем «Сегодня» с актуальной датой, чтобы автоматически отсекать прошлый день при наступлении новых суток
+  // При открытии окна синхронизируем «Сегодня» с актуальной датой и обновляем московскую дату для антифрод-маскирования (00:00 МСК)
   useEffect(() => {
-    if (isOpen && activePreset === 'today') {
+    if (!isOpen) return;
+    setMoscowTodayIso(getMoscowDateIso());
+    if (activePreset === 'today') {
       const today = startOfDay(new Date());
       setStartDate(today);
       setEndDate(today);
     }
+    const timer = window.setInterval(() => {
+      const nextIso = getMoscowDateIso();
+      setMoscowTodayIso((prev) => (prev === nextIso ? prev : nextIso));
+    }, 30000);
+    return () => window.clearInterval(timer);
   }, [isOpen, activePreset]);
 
-  // Состояние вкладки в окне «Опции и настройки»
-  const [optionsTab, setOptionsTab] = useState<OptionsTab>('params');
+  const isRowMaskedForViewer = useCallback(
+    (row: ShiftHistoryRecord): boolean =>
+      shouldMaskShiftRecord(row, effectiveIsSupervisor, moscowTodayIso),
+    [effectiveIsSupervisor, moscowTodayIso]
+  );
+
+  const getDisplayPhoneForViewer = useCallback(
+    (row: ShiftHistoryRecord): string =>
+      isRowMaskedForViewer(row) ? maskPhoneForAntifraud(row.phone) : row.phone,
+    [isRowMaskedForViewer]
+  );
+
+  const getDisplayLinkForViewer = useCallback(
+    (row: ShiftHistoryRecord): string =>
+      isRowMaskedForViewer(row) ? maskLinkForAntifraud(row.link) : row.link,
+    [isRowMaskedForViewer]
+  );
 
   const downloadMenuRef = useRef<HTMLDivElement | null>(null);
   const tableDropdownRef = useRef<HTMLDivElement | null>(null);
@@ -933,7 +1274,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
 
   // Базовый источник записей в зависимости от режима: «Моя смена» или «Группа»
   const activeSourceRecords = useMemo<ShiftHistoryRecord[]>(() => {
-    if (dataScope === 'department') {
+    if (effectiveDataScope === 'department') {
       return departmentRecords.filter((r) => {
         if (r.shareDirection === 'received') return false;
         if (selectedOperatorFilter !== 'all' && r.operatorId !== selectedOperatorFilter) {
@@ -941,7 +1282,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
         }
         if (
           selectedGroupFilter !== 'all' &&
-          (r.groupLeaderName || '').toLowerCase() !== selectedGroupFilter.toLowerCase()
+          !matchesGroupHierarchyFilter(r.operatorId, r.groupLeaderName, selectedGroupFilter, orgAccounts)
         ) {
           return false;
         }
@@ -949,135 +1290,393 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
       });
     }
     return records.filter((r) => r.shareDirection !== 'received');
-  }, [dataScope, departmentRecords, records, selectedOperatorFilter, selectedGroupFilter]);
+  }, [
+    effectiveDataScope,
+    departmentRecords,
+    records,
+    selectedOperatorFilter,
+    selectedGroupFilter,
+    orgAccounts,
+  ]);
 
-  // Вычисление данных для графика за День / Неделю / Месяц / Год (с учетом живых записей таблицы)
+  // 1. Единая фильтрация по дате / периоду (используется и в Таблице, и в Графике)
+  const dateFilteredRecords = useMemo<ShiftHistoryRecord[]>(() => {
+    return activeSourceRecords.filter((r) => {
+      const parsed =
+        parseDateRu(r.date) || (r.timestamp ? startOfDay(new Date(r.timestamp)) : null);
+      if (!parsed) return true;
+      return isWithinDateRangeInclusive(parsed, startDate, endDate);
+    });
+  }, [activeSourceRecords, startDate, endDate]);
+
+  // Реальный расчёт данных графика за День / Неделю / Месяц / Год из единого отфильтрованного источника
   const chartData = useMemo<ChartDataPoint[]>(() => {
-    const liveMnp = activeSourceRecords.filter((r) => r.type === 'MNP').length;
-    const liveCallback = activeSourceRecords.filter(
-      (r) => r.type === 'По времени' || (r.type as string) === 'По просьбе'
-    ).length;
-    const liveAuto = activeSourceRecords.filter((r) => r.type === 'АВТО').length;
-    const liveUnreachableCallback = activeSourceRecords.filter(
-      (r) => r.type === 'Недозвон (По времени)'
-    ).length;
-    const liveUnreachableAuto = activeSourceRecords.filter(
-      (r) => r.type === 'Недозвон (Авто)'
-    ).length;
-    const liveRefused = activeSourceRecords.filter((r) => r.type === 'Отказ').length;
+    const now = new Date();
+    const todayStart = startOfDay(now);
+    const todayStr = formatDateRu(todayStart);
+    const includesToday = isWithinDateRangeInclusive(todayStart, startDate, endDate);
 
-    const makePoint = (
-      label: string,
-      subLabel: string,
-      mnp: number,
-      callback: number,
-      auto: number,
-      refused: number,
-      unreachableCallback: number = 0,
-      unreachableAuto: number = 0
-    ): ChartDataPoint => {
-      const saved = mnp + callback + auto;
-      const unreachable = unreachableCallback + unreachableAuto;
-      const totalCalls = saved + refused + unreachable;
+    interface SlotBucket {
+      label: string;
+      subLabel: string;
+      mnp: number;
+      callback: number;
+      auto: number;
+      refused: number;
+      unreachableCallback: number;
+      unreachableAuto: number;
+    }
+
+    const createEmptyBucket = (label: string, subLabel: string): SlotBucket => ({
+      label,
+      subLabel,
+      mnp: 0,
+      callback: 0,
+      auto: 0,
+      refused: 0,
+      unreachableCallback: 0,
+      unreachableAuto: 0,
+    });
+
+    const classifyAndAdd = (bucket: SlotBucket, rec: ShiftHistoryRecord) => {
+      if (rec.deletedByOperator || rec.type === 'Удален') return;
+      if (rec.type === 'MNP') {
+        bucket.mnp += 1;
+      } else if (rec.type === 'По времени' || (rec.type as string) === 'По просьбе') {
+        bucket.callback += 1;
+      } else if (rec.type === 'АВТО') {
+        bucket.auto += 1;
+      } else if (rec.type === 'Недозвон (По времени)') {
+        bucket.unreachableCallback += 1;
+      } else if (rec.type === 'Недозвон (Авто)') {
+        bucket.unreachableAuto += 1;
+      } else if (rec.type === 'Отказ') {
+        bucket.refused += 1;
+      }
+    };
+
+    const parseRecordDate = (rec: ShiftHistoryRecord): Date | null => {
+      const parsed = parseDateRu(rec.date);
+      if (parsed) return parsed;
+      if (rec.timestamp) {
+        const dt = new Date(rec.timestamp);
+        if (!Number.isNaN(dt.getTime())) return startOfDay(dt);
+      }
+      return null;
+    };
+
+    const parseRecordHour = (rec: ShiftHistoryRecord): number => {
+      const m = (rec.time || '').trim().match(/^(\d{1,2}):(\d{2})/);
+      if (m) {
+        const hh = parseInt(m[1], 10);
+        if (!Number.isNaN(hh) && hh >= 0 && hh <= 23) return hh;
+      }
+      if (rec.timestamp) {
+        const dt = new Date(rec.timestamp);
+        if (!Number.isNaN(dt.getTime())) return dt.getHours();
+      }
+      return now.getHours();
+    };
+
+    const getDayHourSlotIndex = (hour: number): number => {
+      if (hour < 10) return 0;
+      if (hour < 12) return 1;
+      if (hour < 14) return 2;
+      if (hour < 16) return 3;
+      if (hour < 18) return 4;
+      if (hour < 20) return 5;
+      return 6;
+    };
+
+    let buckets: SlotBucket[] = [];
+    let todaySlotIndex = -1;
+
+    if (chartPeriod === 'day') {
+      buckets = [
+        createEmptyBucket('08–10', '08:00–10:00'),
+        createEmptyBucket('10–12', '10:00–12:00'),
+        createEmptyBucket('12–14', '12:00–14:00'),
+        createEmptyBucket('14–16', '14:00–16:00'),
+        createEmptyBucket('16–18', '16:00–18:00'),
+        createEmptyBucket('18–20', '18:00–20:00'),
+        createEmptyBucket('20+', '20:00+'),
+      ];
+      todaySlotIndex = includesToday ? getDayHourSlotIndex(now.getHours()) : -1;
+
+      dateFilteredRecords.forEach((rec) => {
+        const slotIdx = getDayHourSlotIndex(parseRecordHour(rec));
+        classifyAndAdd(buckets[slotIdx], rec);
+      });
+    } else if (chartPeriod === 'week') {
+      const spanDays = Math.round(
+        (startOfDay(endDate).getTime() - startOfDay(startDate).getTime()) / 86400000
+      );
+      const weekDates: Date[] = [];
+      if (spanDays === 6) {
+        for (let i = 0; i < 7; i++) {
+          const d = new Date(
+            startDate.getFullYear(),
+            startDate.getMonth(),
+            startDate.getDate() + i
+          );
+          weekDates.push(d);
+        }
+      } else {
+        const anchor = startOfDay(endDate);
+        const mondayOffset = (anchor.getDay() + 6) % 7;
+        const mondayDate = new Date(
+          anchor.getFullYear(),
+          anchor.getMonth(),
+          anchor.getDate() - mondayOffset
+        );
+        for (let i = 0; i < 7; i++) {
+          weekDates.push(
+            new Date(
+              mondayDate.getFullYear(),
+              mondayDate.getMonth(),
+              mondayDate.getDate() + i
+            )
+          );
+        }
+      }
+
+      buckets = weekDates.map((d) => {
+        const wd = WEEKDAYS_RU[(d.getDay() + 6) % 7];
+        return createEmptyBucket(wd, formatDateRu(d));
+      });
+      todaySlotIndex = includesToday
+        ? weekDates.findIndex((d) => isSameDay(d, todayStart))
+        : -1;
+
+      dateFilteredRecords.forEach((rec) => {
+        const recDate = parseRecordDate(rec);
+        if (!recDate) return;
+        const slotIdx = weekDates.findIndex((d) => isSameDay(d, recDate));
+        if (slotIdx >= 0) {
+          classifyAndAdd(buckets[slotIdx], rec);
+        }
+      });
+    } else if (chartPeriod === 'month') {
+      const targetYear = endDate.getFullYear();
+      const targetMonth = endDate.getMonth();
+      const daysInMonth = new Date(targetYear, targetMonth + 1, 0).getDate();
+      const monthName = MONTH_NAMES_RU[targetMonth];
+      buckets = [
+        createEmptyBucket('1–5', `1–5 · ${monthName}`),
+        createEmptyBucket('6–10', `6–10 · ${monthName}`),
+        createEmptyBucket('11–15', `11–15 · ${monthName}`),
+        createEmptyBucket('16–20', `16–20 · ${monthName}`),
+        createEmptyBucket('21–25', `21–25 · ${monthName}`),
+        createEmptyBucket(`26–${daysInMonth}`, `26–${daysInMonth} · ${monthName}`),
+      ];
+      todaySlotIndex =
+        includesToday &&
+        todayStart.getFullYear() === targetYear &&
+        todayStart.getMonth() === targetMonth
+          ? Math.min(5, Math.floor((now.getDate() - 1) / 5))
+          : -1;
+
+      dateFilteredRecords.forEach((rec) => {
+        const recDate = parseRecordDate(rec);
+        if (
+          !recDate ||
+          recDate.getFullYear() !== targetYear ||
+          recDate.getMonth() !== targetMonth
+        ) {
+          return;
+        }
+        const slotIdx = Math.min(5, Math.floor((recDate.getDate() - 1) / 5));
+        classifyAndAdd(buckets[slotIdx], rec);
+      });
+    } else {
+      const targetYear = endDate.getFullYear();
+      const shortMonths = [
+        'Янв',
+        'Фев',
+        'Мар',
+        'Апр',
+        'Май',
+        'Июн',
+        'Июл',
+        'Авг',
+        'Сен',
+        'Окт',
+        'Ноя',
+        'Дек',
+      ];
+      buckets = shortMonths.map((shortM, mIdx) =>
+        createEmptyBucket(shortM, `${MONTH_NAMES_RU[mIdx]} ${targetYear}`)
+      );
+      todaySlotIndex =
+        includesToday && todayStart.getFullYear() === targetYear ? now.getMonth() : -1;
+
+      dateFilteredRecords.forEach((rec) => {
+        const recDate = parseRecordDate(rec);
+        if (!recDate || recDate.getFullYear() !== targetYear) return;
+        const slotIdx = recDate.getMonth();
+        classifyAndAdd(buckets[slotIdx], rec);
+      });
+    }
+
+    // Ручные корректировки (+1/-1 с главного экрана) применяем ТОЛЬКО для своей смены и только если в выбранный период входит сегодня
+    if (effectiveDataScope === 'own' && stats && includesToday && todaySlotIndex >= 0 && buckets[todaySlotIndex]) {
+      let recTodaySaved = 0;
+      let recTodayRefused = 0;
+      let recTodayUnreachCb = 0;
+      let recTodayUnreachAuto = 0;
+
+      dateFilteredRecords.forEach((rec) => {
+        if (rec.deletedByOperator || rec.type === 'Удален') return;
+        const recDate = parseRecordDate(rec);
+        if (!recDate || !isSameDay(recDate, todayStart)) return;
+        if (
+          rec.type === 'MNP' ||
+          rec.type === 'По времени' ||
+          (rec.type as string) === 'По просьбе' ||
+          rec.type === 'АВТО'
+        ) {
+          recTodaySaved += 1;
+        } else if (rec.type === 'Отказ') {
+          recTodayRefused += 1;
+        } else if (rec.type === 'Недозвон (По времени)') {
+          recTodayUnreachCb += 1;
+        } else if (rec.type === 'Недозвон (Авто)') {
+          recTodayUnreachAuto += 1;
+        }
+      });
+
+      const deltaSaved = Math.max(0, (stats.savedCount || 0) - recTodaySaved);
+      const deltaRefused = Math.max(0, (stats.refusedCount || 0) - recTodayRefused);
+      const statsUnreachCb = stats.unreachableCallbackCount ?? 0;
+      const statsUnreachAuto = stats.unreachableAutoCount ?? 0;
+      const statsUnreachTotal = stats.unreachableCount || 0;
+      const deltaUnreachCb = Math.max(0, statsUnreachCb - recTodayUnreachCb);
+      const deltaUnreachAuto = Math.max(0, statsUnreachAuto - recTodayUnreachAuto);
+      const remUnreach = Math.max(
+        0,
+        statsUnreachTotal -
+          (recTodayUnreachCb + recTodayUnreachAuto + deltaUnreachCb + deltaUnreachAuto)
+      );
+
+      buckets[todaySlotIndex].mnp += deltaSaved;
+      buckets[todaySlotIndex].refused += deltaRefused;
+      buckets[todaySlotIndex].unreachableCallback += deltaUnreachCb;
+      buckets[todaySlotIndex].unreachableAuto += deltaUnreachAuto + remUnreach;
+    } else if (
+      effectiveDataScope === 'department' &&
+      includesToday &&
+      todaySlotIndex >= 0 &&
+      buckets[todaySlotIndex]
+    ) {
+      departmentPackages.forEach((pkg) => {
+        if (selectedOperatorFilter !== 'all' && pkg.operatorId !== selectedOperatorFilter) return;
+        if (
+          selectedGroupFilter !== 'all' &&
+          !matchesGroupHierarchyFilter(
+            pkg.operatorId,
+            pkg.groupLeaderName,
+            selectedGroupFilter,
+            orgAccounts
+          )
+        ) {
+          return;
+        }
+        if (pkg.todayDate !== todayStr || !pkg.todayStats || pkg.todayStats.totalCalls <= 0) {
+          return;
+        }
+        const pkgTodayRecs = (pkg.records || []).filter((r) => {
+          if (r.deletedByOperator || r.type === 'Удален') return false;
+          if (r.shareDirection === 'received') return false;
+          const d = parseRecordDate(r);
+          return d ? isSameDay(d, todayStart) : false;
+        });
+        if (pkgTodayRecs.length === 0) {
+          buckets[todaySlotIndex].mnp += pkg.todayStats.savedCount || 0;
+          buckets[todaySlotIndex].refused += pkg.todayStats.refusedCount || 0;
+          buckets[todaySlotIndex].unreachableAuto += pkg.todayStats.unreachableCount || 0;
+        }
+      });
+    }
+
+    return buckets.map((b) => {
+      const saved = b.mnp + b.callback + b.auto;
+      const unreachable = b.unreachableCallback + b.unreachableAuto;
+      const totalCalls = saved + b.refused + unreachable;
       const conversion = totalCalls > 0 ? Math.round((saved / totalCalls) * 100) : 0;
       return {
-        label,
-        subLabel,
+        label: b.label,
+        subLabel: b.subLabel,
         saved,
-        mnp,
-        callback,
-        auto,
+        mnp: b.mnp,
+        callback: b.callback,
+        auto: b.auto,
         unreachable,
-        unreachableCallback,
-        unreachableAuto,
-        refused,
+        unreachableCallback: b.unreachableCallback,
+        unreachableAuto: b.unreachableAuto,
+        refused: b.refused,
         totalCalls,
         conversion,
       };
+    });
+  }, [
+    chartPeriod,
+    dateFilteredRecords,
+    activeSourceRecords,
+    effectiveDataScope,
+    records,
+    departmentRecords,
+    departmentPackages,
+    selectedGroupFilter,
+    selectedOperatorFilter,
+    orgAccounts,
+    startDate,
+    endDate,
+    stats,
+  ]);
+
+  const chartSummary = useMemo(() => {
+    const periodSaved = chartData.reduce((acc, d) => acc + d.saved, 0);
+    const periodMnp = chartData.reduce((acc, d) => acc + d.mnp, 0);
+    const periodCallback = chartData.reduce((acc, d) => acc + d.callback, 0);
+    const periodAuto = chartData.reduce((acc, d) => acc + d.auto, 0);
+    const periodUnreachableCallback = chartData.reduce(
+      (acc, d) => acc + d.unreachableCallback,
+      0
+    );
+    const periodUnreachableAuto = chartData.reduce(
+      (acc, d) => acc + d.unreachableAuto,
+      0
+    );
+    const periodRefused = chartData.reduce((acc, d) => acc + d.refused, 0);
+    const periodUnreachableTotal = periodUnreachableCallback + periodUnreachableAuto;
+    const periodLosses = periodRefused + periodUnreachableTotal;
+    const periodTotalCalls = periodSaved + periodLosses;
+    const conversionPct =
+      periodTotalCalls > 0 ? Math.round((periodSaved / periodTotalCalls) * 100) : 0;
+    return {
+      periodSaved,
+      periodMnp,
+      periodCallback,
+      periodAuto,
+      periodRefused,
+      periodUnreachableTotal,
+      periodLosses,
+      periodTotalCalls,
+      conversionPct,
     };
-
-    if (chartPeriod === 'day') {
-      return [
-        makePoint('10:00', 'Утренний старт смены', 2, 2, 1, 1, 0, 0),
-        makePoint('12:00', 'Дневной поток (10:00–12:00)', 1, 2, 1, 1, 0, 1),
-        makePoint('14:00', 'Пик дневных сохранений', 5, 3, 2, 2, 1, 0),
-        makePoint('16:00', 'Послеобеденный блок', 2, 2, 1, 2, 0, 1),
-        makePoint('18:00', 'Вечерние перезвоны', 4, 2, 1, 1, 0, 0),
-        makePoint('19:30', 'Вечерняя волна', 2, 2, 1, 1, 1, 0),
-        makePoint(
-          'Сейчас',
-          'Актуальный срез смены',
-          Math.max(4, liveMnp + 3),
-          Math.max(3, liveCallback + 2),
-          Math.max(2, liveAuto + 1),
-          Math.max(1, liveRefused),
-          liveUnreachableCallback,
-          liveUnreachableAuto
-        ),
-      ];
-    }
-
-    if (chartPeriod === 'week') {
-      return [
-        makePoint('Пн', 'Понедельник', 8, 6, 4, 3, 1, 1),
-        makePoint('Вт', 'Вторник', 5, 4, 3, 4, 0, 1),
-        makePoint('Ср', 'Среда (пик недели)', 14, 9, 6, 3, 1, 1),
-        makePoint('Чт', 'Четверг', 6, 5, 4, 4, 1, 1),
-        makePoint('Пт', 'Пятница', 10, 8, 5, 2, 0, 1),
-        makePoint('Сб', 'Суббота', 7, 6, 4, 3, 1, 1),
-        makePoint(
-          'Вс',
-          'Текущая смена',
-          13 + liveMnp,
-          9 + liveCallback,
-          6 + liveAuto,
-          3 + liveRefused,
-          liveUnreachableCallback,
-          liveUnreachableAuto
-        ),
-      ];
-    }
-
-    if (chartPeriod === 'month') {
-      return [
-        makePoint('1–5', '1–5 ноября', 22, 16, 10, 9, 2, 3),
-        makePoint('6–10', '6–10 ноября', 16, 14, 8, 10, 1, 3),
-        makePoint('11–15', '11–15 ноября (максимум)', 32, 24, 15, 9, 2, 2),
-        makePoint('16–20', '16–20 ноября', 19, 15, 10, 9, 1, 3),
-        makePoint('21–25', '21–25 ноября', 25, 19, 12, 8, 1, 2),
-        makePoint(
-          '26–30',
-          '26–30 ноября',
-          29 + liveMnp,
-          22 + liveCallback,
-          14 + liveAuto,
-          8 + liveRefused,
-          1 + liveUnreachableCallback,
-          2 + liveUnreachableAuto
-        ),
-      ];
-    }
-
-    // 'year'
-    return [
-      makePoint('Янв', 'Январь 2026', 68, 52, 34, 32, 4, 8),
-      makePoint('Фев', 'Февраль 2026', 54, 44, 28, 30, 3, 7),
-      makePoint('Мар', 'Март 2026', 92, 72, 48, 34, 5, 9),
-      makePoint('Апр', 'Апрель 2026', 66, 54, 36, 36, 4, 8),
-      makePoint('Май', 'Май 2026', 84, 66, 42, 31, 4, 7),
-      makePoint('Июн', 'Июнь 2026', 72, 58, 38, 29, 3, 7),
-      makePoint(
-        'Июл',
-        'Июль 2026',
-        105 + liveMnp,
-        82 + liveCallback,
-        52 + liveAuto,
-        32 + liveRefused,
-        4 + liveUnreachableCallback,
-        7 + liveUnreachableAuto
-      ),
-    ];
-  }, [chartPeriod, activeSourceRecords]);
+  }, [
+    chartData,
+    effectiveDataScope,
+    records,
+    departmentRecords,
+    departmentPackages,
+    selectedGroupFilter,
+    selectedOperatorFilter,
+    startDate,
+    endDate,
+    chartPeriod,
+    stats,
+  ]);
 
   // Закрытие выпадашки скачивания по клику вне
   useEffect(() => {
@@ -1104,36 +1703,49 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
   }, [isTableDropdownOpen]);
 
   const activeColumnsList = TABLE_COLUMNS.filter((c) =>
-    c.id === 'operator' ? visibleColumns.operator || dataScope === 'department' : visibleColumns[c.id]
+    c.id === 'operator'
+      ? visibleColumns.operator || (effectiveIsSupervisor && effectiveDataScope === 'department')
+      : visibleColumns[c.id]
   );
   const totalActiveColsWeight = Math.max(
     1,
     activeColumnsList.reduce((acc, c) => acc + colWidths[c.id], 0)
   );
 
-  // 1. Отсечение по выбранной дате / периоду (по умолчанию «Сегодня» — отсекает все прошлые дни)
-  const dateFilteredRecords = activeSourceRecords.filter((r) => {
-    const parsed = parseDateRu(r.date);
-    if (!parsed) return true;
-    return isWithinDateRangeInclusive(parsed, startDate, endDate);
-  });
+  // Для сырого журнала (Таблица 1) обычный эксперт видит строго только свои записи (без чужих номеров и ссылок)
+  const rawLogDateFilteredRecords = useMemo<ShiftHistoryRecord[]>(() => {
+    if (effectiveIsSupervisor) {
+      return dateFilteredRecords;
+    }
+    return records
+      .filter((r) => r.shareDirection !== 'received')
+      .filter((r) => {
+        const parsed =
+          parseDateRu(r.date) || (r.timestamp ? startOfDay(new Date(r.timestamp)) : null);
+        if (!parsed) return true;
+        return isWithinDateRangeInclusive(parsed, startDate, endDate);
+      });
+  }, [effectiveIsSupervisor, dateFilteredRecords, records, startDate, endDate]);
 
   // 2. Фильтрация по строке поиска
   const q = searchQuery.trim().toLowerCase();
   const filteredRecords = q
-    ? dateFilteredRecords.filter(
-        (r) =>
-          r.phone.toLowerCase().includes(q) ||
+    ? rawLogDateFilteredRecords.filter((r) => {
+        const visiblePhone = getDisplayPhoneForViewer(r).toLowerCase();
+        const visibleLink = getDisplayLinkForViewer(r).toLowerCase();
+        return (
+          visiblePhone.includes(q) ||
           r.city.toLowerCase().includes(q) ||
           r.type.toLowerCase().includes(q) ||
           r.notes.toLowerCase().includes(q) ||
-          r.link.toLowerCase().includes(q) ||
+          visibleLink.includes(q) ||
           r.time.toLowerCase().includes(q) ||
           r.date.toLowerCase().includes(q) ||
           (r.operatorName || '').toLowerCase().includes(q) ||
           (r.groupLeaderName || '').toLowerCase().includes(q)
-      )
-    : dateFilteredRecords;
+        );
+      })
+    : rawLogDateFilteredRecords;
 
   const totalRowCount = Math.max(MIN_DISPLAY_ROWS, filteredRecords.length);
   const displayRows: (ShiftHistoryRecord | null)[] = Array.from(
@@ -1144,14 +1756,15 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
   const todayLabel = formatDateRu(startDate);
   const verticalDateLabel = filteredRecords[0]?.date || todayLabel;
 
-  // Уникальные РГ для фильтрации (включая базовый перечень и пакеты из папки)
-  const availableGroups = Array.from(
-    new Set(
-      [
-        ...BUILTIN_SAMPLE_EMPLOYEES.map((s) => s.groupLeaderName),
-        ...departmentPackages.map((p) => (p.groupLeaderName || '').trim()),
-      ].filter(Boolean)
-    )
+  // Иерархия РГ -> ВС для фильтрации (включая единый реестр профилей и пакеты из папки)
+  const groupHierarchyOptions = useMemo(
+    () =>
+      buildGroupHierarchyOptions(
+        orgAccounts,
+        departmentPackages,
+        BUILTIN_SAMPLE_EMPLOYEES.map((s) => s.groupLeaderName)
+      ),
+    [orgAccounts, departmentPackages]
   );
 
   // Единый список сотрудников для сводных таблиц «День», «Месяц» и «Норма»
@@ -1177,7 +1790,12 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
     for (const sample of BUILTIN_SAMPLE_EMPLOYEES) {
       if (
         selectedGroupFilter !== 'all' &&
-        sample.groupLeaderName.toLowerCase() !== selectedGroupFilter.toLowerCase()
+        !matchesGroupHierarchyFilter(
+          sample.operatorId,
+          sample.groupLeaderName,
+          selectedGroupFilter,
+          orgAccounts
+        )
       ) {
         continue;
       }
@@ -1201,14 +1819,19 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
     for (const pkg of departmentPackages) {
       if (
         selectedGroupFilter !== 'all' &&
-        (pkg.groupLeaderName || '').toLowerCase() !== selectedGroupFilter.toLowerCase()
+        !matchesGroupHierarchyFilter(
+          pkg.operatorId,
+          pkg.groupLeaderName,
+          selectedGroupFilter,
+          orgAccounts
+        )
       ) {
         continue;
       }
       if (selectedOperatorFilter !== 'all' && pkg.operatorId !== selectedOperatorFilter) {
         continue;
       }
-      const key = (pkg.operatorId || pkg.operatorName || 'operator').trim().toLowerCase();
+      const key = (pkg.operatorId || pkg.operatorName || 'expert').trim().toLowerCase();
       const existing = map.get(key);
       map.set(key, {
         key,
@@ -1237,6 +1860,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
     departmentPackages,
     selectedGroupFilter,
     selectedOperatorFilter,
+    orgAccounts,
     searchQuery,
   ]);
 
@@ -1490,12 +2114,11 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
     };
 
     let lines: string[] = [];
-    let fileTag = dataScope === 'department' ? 'Группа' : 'Смена';
+    let fileTag = effectiveDataScope === 'department' ? 'Группа' : 'Смена';
 
     if (
-      dataScope === 'department' &&
-      urmConfig.isSupervisorReader &&
-      groupTableMode === 'daily_summary'
+      effectiveDataScope === 'department' &&
+      effectiveGroupTableMode === 'daily_summary'
     ) {
       fileTag = 'Группа_День';
       const headers = ['Сотрудник', 'Обработано', 'Сохранено', 'Конверсия', 'Отказы', 'Реди'];
@@ -1527,9 +2150,8 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
           .join(';'),
       ];
     } else if (
-      dataScope === 'department' &&
-      urmConfig.isSupervisorReader &&
-      groupTableMode === 'monthly_plan'
+      effectiveDataScope === 'department' &&
+      effectiveGroupTableMode === 'monthly_plan'
     ) {
       fileTag = 'Группа_Месяц';
       const headers = ['Сотрудник', 'Сохранено', 'План', 'Конверсия', 'Уровень'];
@@ -1556,7 +2178,10 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
           .map(escapeCsv)
           .join(';'),
       ];
-    } else if (dataScope === 'department' && groupTableMode === 'plans_norm') {
+    } else if (
+      effectiveDataScope === 'department' &&
+      effectiveGroupTableMode === 'plans_norm'
+    ) {
       fileTag = 'Группа_Норма';
       const headers = ['Сотрудник', '82%', '100%'];
       lines = [
@@ -1593,11 +2218,11 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
             formatSecondsToHms(r.readyTimeSeconds ?? stats?.readyTimeSeconds ?? 0),
             r.operatorName || urmConfig.operatorName || 'Сотрудник',
             r.groupLeaderName || urmConfig.groupLeaderName || '',
-            r.phone,
+            getDisplayPhoneForViewer(r),
             r.type,
             r.attemptCount ?? 0,
             r.city,
-            r.link,
+            getDisplayLinkForViewer(r),
             r.notes,
           ]
             .map(escapeCsv)
@@ -1620,7 +2245,9 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
   };
 
   const handleCopyLink = (row: ShiftHistoryRecord) => {
-    const textToCopy = row.link || row.phone;
+    const safeLink = getDisplayLinkForViewer(row);
+    const safePhone = getDisplayPhoneForViewer(row);
+    const textToCopy = safeLink || safePhone;
     navigator.clipboard.writeText(textToCopy);
     setCopiedRowId(row.id);
     setTimeout(() => {
@@ -1629,11 +2256,96 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
   };
 
   const handleCopyPhone = (row: ShiftHistoryRecord) => {
-    navigator.clipboard.writeText(row.phone);
+    const safePhone = getDisplayPhoneForViewer(row);
+    navigator.clipboard.writeText(safePhone);
     setCopiedPhoneId(row.id);
     setTimeout(() => {
       setCopiedPhoneId((prev) => (prev === row.id ? null : prev));
     }, 1500);
+  };
+
+  const handleConfirmDeletePendingRow = async () => {
+    if (!pendingDeleteRow || !effectiveIsSupervisor || isDeletingRow) return;
+    setIsDeletingRow(true);
+    const targetRow = pendingDeleteRow;
+    try {
+      if (effectiveDataScope === 'department') {
+        const res = await deleteEmployeeRecordInUrmFolder(
+          targetRow.id,
+          targetRow.operatorId,
+          { ...urmConfig, isSupervisorReader: effectiveIsSupervisor }
+        );
+
+        setDepartmentRecords((prev) => prev.filter((r) => r.id !== targetRow.id));
+        if (res.ok && res.updatedPackage) {
+          const updPkg = res.updatedPackage;
+          setDepartmentPackages((prev) =>
+            prev.map((p) => (p.operatorId === updPkg.operatorId ? updPkg : p))
+          );
+        } else if (targetRow.operatorId) {
+          const moscowMonthKey = moscowTodayIso.slice(0, 7);
+          const recIso = recordDateToMoscowIso(targetRow) || moscowTodayIso;
+          const recMonthKey = recIso.slice(0, 7);
+          const isCountableOutcome =
+            !targetRow.deletedByOperator &&
+            targetRow.type !== 'Удален' &&
+            targetRow.shareDirection !== 'received';
+
+          setDepartmentPackages((prev) =>
+            prev.map((p) => {
+              if (p.operatorId !== targetRow.operatorId) return p;
+              const prefix = `${p.operatorId}__`;
+              const rawId = targetRow.id.startsWith(prefix)
+                ? targetRow.id.slice(prefix.length)
+                : targetRow.id;
+              const nextTodayStats = { ...p.todayStats };
+              if (
+                isCountableOutcome &&
+                recMonthKey === moscowMonthKey &&
+                p.todayDate &&
+                targetRow.date === p.todayDate
+              ) {
+                nextTodayStats.totalCalls = Math.max(0, (nextTodayStats.totalCalls || 0) - 1);
+                if (
+                  targetRow.type === 'MNP' ||
+                  targetRow.type === 'По времени' ||
+                  (targetRow.type as string) === 'По просьбе' ||
+                  targetRow.type === 'АВТО'
+                ) {
+                  nextTodayStats.savedCount = Math.max(0, (nextTodayStats.savedCount || 0) - 1);
+                } else if (targetRow.type === 'Отказ') {
+                  nextTodayStats.refusedCount = Math.max(0, (nextTodayStats.refusedCount || 0) - 1);
+                } else if (
+                  targetRow.type === 'Недозвон (По времени)' ||
+                  targetRow.type === 'Недозвон (Авто)'
+                ) {
+                  nextTodayStats.unreachableCount = Math.max(
+                    0,
+                    (nextTodayStats.unreachableCount || 0) - 1
+                  );
+                }
+              }
+              return {
+                ...p,
+                todayStats: nextTodayStats,
+                records: (p.records || []).filter((r) => r.id !== rawId && r.id !== targetRow.id),
+              };
+            })
+          );
+        }
+
+        const myOpId = (urmConfig.operatorId || '').trim().toLowerCase();
+        const rowOpId = (targetRow.operatorId || '').trim().toLowerCase();
+        if (myOpId && rowOpId === myOpId) {
+          onDeleteRecord?.(targetRow.id);
+        }
+      } else {
+        onDeleteRecord?.(targetRow.id);
+      }
+      setPendingDeleteRow(null);
+    } finally {
+      setIsDeletingRow(false);
+    }
   };
 
   // Перетаскивание границы столбца мышью прямо в шапке таблицы
@@ -1666,20 +2378,24 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
     if (preset === 'today') {
       setStartDate(base);
       setEndDate(base);
+      setChartPeriod('day');
     } else if (preset === 'yesterday') {
       const yest = new Date(base);
       yest.setDate(yest.getDate() - 1);
       setStartDate(yest);
       setEndDate(yest);
+      setChartPeriod('day');
     } else if (preset === 'week') {
       const weekAgo = new Date(base);
       weekAgo.setDate(weekAgo.getDate() - 6);
       setStartDate(weekAgo);
       setEndDate(base);
+      setChartPeriod('week');
     } else if (preset === 'month') {
       const monthStart = new Date(base.getFullYear(), base.getMonth(), 1);
       setStartDate(monthStart);
       setEndDate(base);
+      setChartPeriod('month');
     }
   };
 
@@ -1712,6 +2428,21 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
     setStartDate(tempStartDate);
     setEndDate(tempEndDate);
     setActivePreset('custom');
+    const diffDays = Math.round(
+      (startOfDay(tempEndDate).getTime() - startOfDay(tempStartDate).getTime()) / 86400000
+    );
+    if (isSameDay(tempStartDate, tempEndDate)) {
+      setChartPeriod('day');
+    } else if (diffDays <= 7) {
+      setChartPeriod('week');
+    } else if (
+      tempStartDate.getFullYear() === tempEndDate.getFullYear() &&
+      tempStartDate.getMonth() === tempEndDate.getMonth()
+    ) {
+      setChartPeriod('month');
+    } else {
+      setChartPeriod('year');
+    }
     setIsCalendarOpen(false);
   };
 
@@ -1720,6 +2451,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
     setActivePreset('today');
     setStartDate(defaultDay);
     setEndDate(defaultDay);
+    setChartPeriod('day');
     setSelectedGroupFilter('all');
     setSelectedOperatorFilter('all');
   };
@@ -1796,8 +2528,8 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
       <div
         className={`relative flex-1 ${
           mainView === 'table' &&
-          dataScope === 'department' &&
-          groupTableMode !== 'log'
+          effectiveDataScope === 'department' &&
+          effectiveGroupTableMode !== 'log'
             ? 'w-fit min-w-[760px] max-w-full mx-auto'
             : 'w-full'
         } h-full bg-white rounded-3xl border border-[#EBECEF] shadow-mts-card overflow-hidden overscroll-contain flex flex-col transition-all duration-200`}
@@ -1806,19 +2538,21 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
         <div className="px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-4 border-b border-[#EBECEF]">
           <div className="flex items-center flex-wrap gap-3">
             <h1 className="text-lg sm:text-xl font-black text-[#1D2023] font-mts-extended tracking-tight">
-              Статистика группы
+              {effectiveIsSupervisor || effectiveDataScope === 'department'
+                ? 'Статистика группы'
+                : 'Статистика смены'}
             </h1>
 
-            {/* Единая капсула: [ Таблица: День ⌄ | График ] */}
+            {/* Единая капсула [ Таблица: ... ⌄ | График ] — пункт «Группа: Журнал» доступен только для РГ / ВС */}
             {(() => {
               const activeTableLabel =
-                dataScope === 'own'
+                effectiveDataScope === 'own'
                   ? 'Моя смена'
-                  : groupTableMode === 'log'
+                  : effectiveGroupTableMode === 'log'
                   ? 'Журнал'
-                  : urmConfig.isSupervisorReader && groupTableMode === 'daily_summary'
+                  : effectiveGroupTableMode === 'daily_summary'
                   ? 'День'
-                  : urmConfig.isSupervisorReader && groupTableMode === 'monthly_plan'
+                  : effectiveGroupTableMode === 'monthly_plan'
                   ? 'Месяц'
                   : 'Норма';
 
@@ -1833,44 +2567,45 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                   key: 'own',
                   label: 'Моя смена',
                   scope: 'own',
-                  isActive: dataScope === 'own',
+                  isActive: effectiveDataScope === 'own',
                 },
-                {
-                  key: 'dept_log',
-                  label: 'Группа: Журнал',
-                  scope: 'department',
-                  mode: 'log',
-                  isActive: dataScope === 'department' && groupTableMode === 'log',
-                },
-                ...(urmConfig.isSupervisorReader
+                ...(effectiveIsSupervisor
                   ? [
                       {
-                        key: 'dept_daily',
-                        label: 'Группа: День',
+                        key: 'dept_log',
+                        label: 'Группа: Журнал',
                         scope: 'department' as DataScopeMode,
-                        mode: 'daily_summary' as GroupTableMode,
+                        mode: 'log' as GroupTableMode,
                         isActive:
-                          dataScope === 'department' && groupTableMode === 'daily_summary',
-                      },
-                      {
-                        key: 'dept_monthly',
-                        label: 'Группа: Месяц',
-                        scope: 'department' as DataScopeMode,
-                        mode: 'monthly_plan' as GroupTableMode,
-                        isActive:
-                          dataScope === 'department' && groupTableMode === 'monthly_plan',
+                          effectiveDataScope === 'department' && effectiveGroupTableMode === 'log',
                       },
                     ]
                   : []),
+                {
+                  key: 'dept_daily',
+                  label: 'Группа: День',
+                  scope: 'department',
+                  mode: 'daily_summary',
+                  isActive:
+                    effectiveDataScope === 'department' &&
+                    effectiveGroupTableMode === 'daily_summary',
+                },
+                {
+                  key: 'dept_monthly',
+                  label: 'Группа: Месяц',
+                  scope: 'department',
+                  mode: 'monthly_plan',
+                  isActive:
+                    effectiveDataScope === 'department' &&
+                    effectiveGroupTableMode === 'monthly_plan',
+                },
                 {
                   key: 'dept_norm',
                   label: 'Группа: Норма',
                   scope: 'department',
                   mode: 'plans_norm',
                   isActive:
-                    dataScope === 'department' &&
-                    (groupTableMode === 'plans_norm' ||
-                      (!urmConfig.isSupervisorReader && groupTableMode !== 'log')),
+                    effectiveDataScope === 'department' && effectiveGroupTableMode === 'plans_norm',
                 },
               ];
 
@@ -1907,6 +2642,9 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                       onClick={() => {
                         setMainView('chart');
                         setIsTableDropdownOpen(false);
+                        if (effectiveDataScope === 'department') {
+                          refreshDepartmentFolderStats();
+                        }
                       }}
                       className={`h-8 px-3.5 rounded-full text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap ${
                         mainView === 'chart'
@@ -1959,10 +2697,10 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
               const isOpenSearch = isSearchExpanded || Boolean(searchQuery);
               return (
                 <div
-                  className={`h-9 rounded-full flex items-center overflow-hidden transition-[width,background-color,border-color] duration-200 ease-out ${
+                  className={`h-10 rounded-full flex items-center overflow-hidden transition-[width,background-color,border-color] duration-200 ease-out ${
                     isOpenSearch
                       ? 'w-44 sm:w-52 bg-white border border-[#0077FF] ring-1 ring-[#0077FF]/30 pl-3.5 pr-1.5 justify-between'
-                      : 'w-9 bg-[#F2F3F7] hover:bg-[#E5E7EB] border border-transparent justify-center'
+                      : 'w-10 bg-[#F4F5F7] hover:bg-[#EBECEF] border border-transparent justify-center'
                   }`}
                 >
                   {isOpenSearch ? (
@@ -1995,7 +2733,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                           setIsSearchExpanded(false);
                         }}
                         aria-label="Очистить и свернуть поиск"
-                        className="w-6 h-6 rounded-full hover:bg-[#F2F3F7] text-[#8C95A0] hover:text-[#1D2023] flex items-center justify-center transition-colors shrink-0 cursor-pointer ml-1"
+                        className="w-7 h-7 rounded-full hover:bg-[#F4F5F7] text-[#8C95A0] hover:text-[#1D2023] flex items-center justify-center transition-colors shrink-0 cursor-pointer ml-1"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -2011,7 +2749,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                       }}
                       title="Поиск"
                       aria-label="Поиск"
-                      className="w-9 h-9 rounded-full text-[#1D2023] flex items-center justify-center cursor-pointer"
+                      className="w-10 h-10 rounded-full text-[#1D2023] flex items-center justify-center cursor-pointer"
                     >
                       <Search className="w-4 h-4 stroke-[1.75]" />
                     </button>
@@ -2029,14 +2767,21 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
               }}
               title="Фильтры"
               aria-label="Фильтры"
-              className="w-9 h-9 rounded-full bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer relative"
+              className="w-10 h-10 rounded-full bg-[#F4F5F7] hover:bg-[#EBECEF] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer relative"
             >
-              <Filter className="w-4 h-4 stroke-[1.75]" />
-              {(selectedGroupFilter !== 'all' ||
-                selectedOperatorFilter !== 'all' ||
-                activePreset !== 'today') && (
-                <span className="w-2 h-2 rounded-full bg-[#E30613] absolute top-1.5 right-1.5 ring-2 ring-white" />
-              )}
+              <span className="relative inline-flex items-center justify-center">
+                <Filter className="w-4 h-4 stroke-[1.75]" />
+                {((effectiveDataScope === 'department' &&
+                  (selectedGroupFilter !== 'all' || selectedOperatorFilter !== 'all')) ||
+                  activePreset !== 'today' ||
+                  !isSameDay(startDate, new Date()) ||
+                  !isSameDay(endDate, new Date())) && (
+                  <span
+                    aria-hidden="true"
+                    className="w-2.5 h-2.5 rounded-full bg-[#E30613] ring-2 ring-white absolute -top-1 -right-1 pointer-events-none"
+                  />
+                )}
+              </span>
             </button>
 
             {/* 2. Кнопка Скачать */}
@@ -2046,17 +2791,17 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                 onClick={() => setIsDownloadDropdownOpen((prev) => !prev)}
                 title="Скачать"
                 aria-label="Скачать"
-                className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                className={`w-10 h-10 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
                   isDownloadDropdownOpen
-                    ? 'bg-[#1D2023] text-white shadow-sm'
-                    : 'bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[#1D2023]'
+                    ? 'bg-[#1D2023] text-white'
+                    : 'bg-[#F4F5F7] hover:bg-[#EBECEF] text-[#1D2023]'
                 }`}
               >
                 <Download className="w-4 h-4 stroke-[1.75]" />
               </button>
 
               {isDownloadDropdownOpen && (
-                <div className="absolute right-0 top-11 z-30 w-64 bg-white rounded-2xl border border-[#EBECEF] shadow-xl p-2 animate-in fade-in zoom-in-95 duration-150">
+                <div className="absolute right-0 top-12 z-30 w-64 bg-white rounded-2xl border border-[#EBECEF] shadow-xl p-2 animate-in fade-in zoom-in-95 duration-150">
                   <button
                     type="button"
                     onClick={handleDownloadCsv}
@@ -2095,30 +2840,22 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                 setIsDownloadDropdownOpen(false);
                 setIsOptionsModalOpen(true);
               }}
-              title="Опции и настройки"
-              aria-label="Опции и настройки"
-              className="w-9 h-9 rounded-full bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer relative"
+              title="Настройки столбцов"
+              aria-label="Настройки столбцов"
+              className="w-10 h-10 rounded-full bg-[#F4F5F7] hover:bg-[#EBECEF] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer relative"
             >
               <Settings className="w-4 h-4 stroke-[1.75]" />
-              {urmConfig.enabled && (
-                <span
-                  title="Бесконтактная передача статистики активна"
-                  className="w-2 h-2 rounded-full bg-[#109E59] absolute top-1.5 right-1.5 ring-2 ring-white"
-                />
-              )}
             </button>
 
-            {/* Жемчужина закрытия страницы */}
+            {/* 4. Кнопка закрытия страницы в едином стиле */}
             <button
               type="button"
               onClick={onClose}
               title="Закрыть"
               aria-label="Закрыть окно"
-              className="pearl-droplet-sphere overflow-hidden border-0 outline-none group w-9 h-9 rounded-full flex items-center justify-center cursor-pointer active:scale-95 transition-transform ml-1"
+              className="w-10 h-10 rounded-full bg-[#F4F5F7] hover:bg-[#EBECEF] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer group"
             >
-              <span className="relative z-10 flex items-center justify-center text-[#56606B] transition-transform duration-500 ease-in-out group-hover:rotate-360">
-                <Plus className="w-4 h-4 stroke-[2.2]" />
-              </span>
+              <Plus className="w-4 h-4 stroke-[1.75] transition-transform duration-500 ease-in-out group-hover:rotate-360" />
             </button>
           </div>
         </div>
@@ -2126,9 +2863,8 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
         {/* РАБОЧАЯ ОБЛАСТЬ */}
         <div className="flex-1 w-full bg-white overflow-hidden flex flex-col">
           {mainView === 'table' ? (
-            dataScope === 'department' &&
-            urmConfig.isSupervisorReader &&
-            groupTableMode === 'daily_summary' ? (
+            effectiveDataScope === 'department' &&
+            effectiveGroupTableMode === 'daily_summary' ? (
               /* ТАБЛИЦА 2: СВОДКА ЗА ДЕНЬ (Только для Администратора) */
               <div className="flex-1 bg-white overflow-y-auto overflow-x-auto overscroll-contain font-mts-compact">
                 <table className="w-full min-w-[740px] border-collapse text-left font-mts-compact">
@@ -2259,23 +2995,25 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                   </tfoot>
                 </table>
               </div>
-            ) : dataScope === 'department' &&
-              urmConfig.isSupervisorReader &&
-              groupTableMode === 'monthly_plan' ? (
+            ) : effectiveDataScope === 'department' &&
+              effectiveGroupTableMode === 'monthly_plan' ? (
               /* ТАБЛИЦА 3: ПЛАН МЕСЯЦА (Только для Администратора) */
               <div className="flex-1 bg-white overflow-y-auto overflow-x-auto overscroll-contain font-mts-compact">
-                {/* Компактная сводка выполнения нормативов по группе (из Скрина 1: Доп / Цель / Агр) */}
-                <div className="px-4 py-2 bg-[#F8F9FB] border-b border-[#DFE2E8] flex flex-wrap items-center justify-between gap-3 text-xs">
+                {/* Компактная сводка выполнения нормативов по группе в спокойном стиле МТС */}
+                <div className="px-4 py-2 bg-white border-b border-[#EBECEF] flex flex-wrap items-center justify-between gap-3 text-xs">
                   <span className="font-semibold text-[#626C77]">Выполнение по группе</span>
-                  <div className="flex items-center gap-2">
-                    <span className="px-2.5 py-0.5 rounded-md bg-[#FFE699] text-[#664D03] font-semibold tabular-nums">
-                      Доп {formatPctRu(monthlyPlanData.shareTolerancePct, 1)}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 bg-[#F4F5F7] text-[#1D2023] rounded-full px-3 py-1 text-xs font-medium tabular-nums">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#D97706] shrink-0" />
+                      <span>Доп {formatPctRu(monthlyPlanData.shareTolerancePct, 1)}</span>
                     </span>
-                    <span className="px-2.5 py-0.5 rounded-md bg-[#B7E4C7] text-[#0F5132] font-semibold tabular-nums">
-                      Цель {formatPctRu(monthlyPlanData.shareTargetPct, 1)}
+                    <span className="inline-flex items-center gap-1.5 bg-[#F4F5F7] text-[#1D2023] rounded-full px-3 py-1 text-xs font-medium tabular-nums">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#16A34A] shrink-0" />
+                      <span>Цель {formatPctRu(monthlyPlanData.shareTargetPct, 1)}</span>
                     </span>
-                    <span className="px-2.5 py-0.5 rounded-md bg-[#4472C4] text-white font-semibold tabular-nums">
-                      Агр {formatPctRu(monthlyPlanData.shareAggressionPct, 1)}
+                    <span className="inline-flex items-center gap-1.5 bg-[#F4F5F7] text-[#1D2023] rounded-full px-3 py-1 text-xs font-medium tabular-nums">
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#2563EB] shrink-0" />
+                      <span>Агр {formatPctRu(monthlyPlanData.shareAggressionPct, 1)}</span>
                     </span>
                   </div>
                 </div>
@@ -2394,104 +3132,106 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                   </tfoot>
                 </table>
               </div>
-            ) : dataScope === 'department' &&
-              (groupTableMode === 'plans_norm' ||
-                (!urmConfig.isSupervisorReader && groupTableMode !== 'log')) ? (
-              /* ТАБЛИЦА 4: НОРМА НА МЕСЯЦ — АНОНС 82% И 100% (Видна всем сотрудникам, редактируется Администратором) */
+            ) : effectiveDataScope === 'department' &&
+              effectiveGroupTableMode === 'plans_norm' ? (
+              /* ТАБЛИЦА 4: НОРМА НА МЕСЯЦ — АНОНС 82% И 100% (Только для руководителей РГ / ВС) */
               <div className="flex-1 bg-white overflow-y-auto overflow-x-auto overscroll-contain font-mts-compact">
-                {/* Шапка ежемесячных порогов конверсии (Штат / Стажёры): редактируемая у админа, только чтение у сотрудника */}
-                <div className="px-4 py-2.5 bg-[#F8F9FB] border-b border-[#DFE2E8] flex flex-wrap items-center justify-between gap-4">
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-xs font-bold text-[#1D2023]">Штат, %</span>
-                    <div className="inline-flex items-center gap-1.5">
-                      {(
-                        [
-                          { field: 'tolerance', label: 'Доп', cls: 'bg-[#FFE699] text-[#664D03]' },
-                          { field: 'target', label: 'Цель', cls: 'bg-[#B7E4C7] text-[#0F5132]' },
-                          { field: 'aggression', label: 'Агр', cls: 'bg-[#4472C4] text-white' },
-                        ] as const
-                      ).map((item) =>
-                        urmConfig.isSupervisorReader ? (
-                          <label
-                            key={`reg-bar-${item.field}`}
-                            className="inline-flex items-center gap-1 bg-white px-2 py-1 rounded-lg border border-[#D5D8DD] focus-within:border-[#0077FF] focus-within:ring-1 focus-within:ring-[#0077FF]/30 transition-all"
-                          >
-                            <span className="text-[11px] font-medium text-[#656F7D]">{item.label}</span>
-                            <input
-                              type="number"
-                              min={0}
-                              max={100}
-                              value={groupKpiTargets.regular[item.field]}
-                              onChange={(e) => {
-                                const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-                                updateAndSaveGroupKpiTargets({
-                                  ...groupKpiTargets,
-                                  regular: {
-                                    ...groupKpiTargets.regular,
-                                    [item.field]: val,
-                                  },
-                                });
-                              }}
-                              className="w-9 text-center text-xs font-bold text-[#1D2023] tabular-nums focus:outline-none"
-                            />
-                          </label>
-                        ) : (
-                          <span
-                            key={`reg-bar-${item.field}`}
-                            className={`px-2 py-0.5 rounded-md text-xs font-semibold tabular-nums ${item.cls}`}
-                          >
-                            {item.label} {groupKpiTargets.regular[item.field]}%
-                          </span>
-                        )
-                      )}
-                    </div>
+                {/* Шапка ежемесячных порогов конверсии (Штат / Стажёры) в чистом контрастном стиле */}
+                <div className="px-4 py-2.5 bg-white border-b border-[#EBECEF] flex flex-wrap items-center justify-between gap-4">
+                  <div className="flex flex-wrap items-center gap-3">
+                    {(
+                      [
+                        { section: 'regular' as const, title: 'Штат:' },
+                        { section: 'trainee' as const, title: 'Стажёры:' },
+                      ] as const
+                    ).map((group) => (
+                      <div
+                        key={group.section}
+                        className="inline-flex flex-wrap items-center gap-3 px-3.5 py-1.5 rounded-xl bg-[#F4F5F7] border border-[#E2E5E9] text-xs"
+                      >
+                        <span className="font-bold text-[#1D2023]">{group.title}</span>
+                        <div className="inline-flex flex-wrap items-center gap-2">
+                          {(
+                            [
+                              { field: 'tolerance', label: 'Доп', dotCls: 'bg-[#D97706]' },
+                              { field: 'target', label: 'Цель', dotCls: 'bg-[#16A34A]' },
+                              { field: 'aggression', label: 'Агр', dotCls: 'bg-[#2563EB]' },
+                            ] as const
+                          ).map((item, idx) => (
+                            <React.Fragment key={`${group.section}-bar-${item.field}`}>
+                              {idx > 0 && (
+                                <span className="text-[#CBD5E1] select-none" aria-hidden="true">
+                                  ·
+                                </span>
+                              )}
+                              {effectiveIsSupervisor ? (
+                                <label className="inline-flex items-center gap-1.5 tabular-nums cursor-text">
+                                  <span className="text-[#626C77] font-medium">{item.label}</span>
+                                  <span className={`w-2 h-2 rounded-full shrink-0 ${item.dotCls}`} />
+                                  <span className="inline-flex items-center rounded-md bg-white/80 focus-within:bg-white border border-transparent focus-within:border-[#0077FF] focus-within:ring-1 focus-within:ring-[#0077FF]/30 px-1 py-0.5 transition-all">
+                                    <input
+                                      type="text"
+                                      inputMode="numeric"
+                                      maxLength={3}
+                                      value={getNormNumericInputValue(
+                                        `${group.section}:${item.field}`,
+                                        groupKpiTargets[group.section][item.field]
+                                      )}
+                                      onChange={(e) =>
+                                        handleNormThresholdChange(
+                                          group.section,
+                                          item.field,
+                                          e.target.value
+                                        )
+                                      }
+                                      onBlur={() =>
+                                        handleNormThresholdBlur(group.section, item.field)
+                                      }
+                                      className="w-7 bg-transparent text-right text-xs font-bold text-[#1D2023] tabular-nums focus:outline-none"
+                                    />
+                                    <span className="text-[#1D2023] font-bold">%</span>
+                                  </span>
+                                </label>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5 tabular-nums">
+                                  <span className="text-[#626C77] font-medium">{item.label}</span>
+                                  <span className={`w-2 h-2 rounded-full shrink-0 ${item.dotCls}`} />
+                                  <span className="text-[#1D2023] font-bold">
+                                    {groupKpiTargets[group.section][item.field]}%
+                                  </span>
+                                </span>
+                              )}
+                            </React.Fragment>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
                   </div>
 
-                  <div className="flex items-center gap-2.5">
-                    <span className="text-xs font-bold text-[#1D2023]">Стажёры, %</span>
-                    <div className="inline-flex items-center gap-1.5">
-                      {(
-                        [
-                          { field: 'tolerance', label: 'Доп', cls: 'bg-[#FFE699] text-[#664D03]' },
-                          { field: 'target', label: 'Цель', cls: 'bg-[#B7E4C7] text-[#0F5132]' },
-                          { field: 'aggression', label: 'Агр', cls: 'bg-[#4472C4] text-white' },
-                        ] as const
-                      ).map((item) =>
-                        urmConfig.isSupervisorReader ? (
-                          <label
-                            key={`tr-bar-${item.field}`}
-                            className="inline-flex items-center gap-1 bg-white px-2 py-1 rounded-lg border border-[#D5D8DD] focus-within:border-[#0077FF] focus-within:ring-1 focus-within:ring-[#0077FF]/30 transition-all"
-                          >
-                            <span className="text-[11px] font-medium text-[#656F7D]">{item.label}</span>
-                            <input
-                              type="number"
-                              min={0}
-                              max={100}
-                              value={groupKpiTargets.trainee[item.field]}
-                              onChange={(e) => {
-                                const val = Math.max(0, Math.min(100, Number(e.target.value) || 0));
-                                updateAndSaveGroupKpiTargets({
-                                  ...groupKpiTargets,
-                                  trainee: {
-                                    ...groupKpiTargets.trainee,
-                                    [item.field]: val,
-                                  },
-                                });
-                              }}
-                              className="w-9 text-center text-xs font-bold text-[#1D2023] tabular-nums focus:outline-none"
-                            />
-                          </label>
-                        ) : (
-                          <span
-                            key={`tr-bar-${item.field}`}
-                            className={`px-2 py-0.5 rounded-md text-xs font-semibold tabular-nums ${item.cls}`}
-                          >
-                            {item.label} {groupKpiTargets.trainee[item.field]}%
-                          </span>
-                        )
-                      )}
+                  {effectiveIsSupervisor && (
+                    <div className="flex items-center ml-auto">
+                      <button
+                        type="button"
+                        disabled={(!hasUnsavedNormChanges && !justSavedNorm) || isSavingNorm}
+                        onClick={handleSaveAndPublishNormTargets}
+                        className={`h-8 px-3.5 rounded-lg text-xs font-bold flex items-center justify-center transition-colors ${
+                          justSavedNorm
+                            ? 'bg-[#DCFCE7] text-[#166534] border border-[#BBF7D0] cursor-default'
+                            : hasUnsavedNormChanges
+                            ? 'bg-[#0077FF] hover:bg-[#0066DD] text-white shadow-2xs cursor-pointer disabled:opacity-70'
+                            : 'bg-[#F4F5F7] text-[#8C95A0] border border-[#E2E5E9] cursor-not-allowed'
+                        }`}
+                      >
+                        <span>
+                          {justSavedNorm
+                            ? 'Сохранено ✓'
+                            : isSavingNorm
+                            ? 'Сохранение...'
+                            : 'Сохранить'}
+                        </span>
+                      </button>
                     </div>
-                  </div>
+                  )}
                 </div>
 
                 <table className="w-full min-w-[580px] border-collapse text-left font-mts-compact">
@@ -2505,12 +3245,12 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                       </th>
                       <th
                         className={`h-8 px-5 text-center text-xs font-semibold text-[#4E5761] whitespace-nowrap ${
-                          urmConfig.isSupervisorReader ? 'border-r border-[#DFE2E8]' : ''
+                          effectiveIsSupervisor ? 'border-r border-[#DFE2E8]' : ''
                         }`}
                       >
                         100%
                       </th>
-                      {urmConfig.isSupervisorReader && (
+                      {effectiveIsSupervisor && (
                         <th className="h-8 px-4 text-center text-xs font-semibold text-[#4E5761] whitespace-nowrap">
                           Шкала
                         </th>
@@ -2533,7 +3273,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                           <td className="px-4 text-xs font-medium text-[#1D2023] border-r border-[#DFE2E8] whitespace-nowrap">
                             <div className="flex items-center justify-between gap-4">
                               <span>{row.operatorName}</span>
-                              {!urmConfig.isSupervisorReader && currentOverride.isTrainee && (
+                              {!effectiveIsSupervisor && currentOverride.isTrainee && (
                                 <span className="text-[11px] font-normal text-[#8C95A0] shrink-0">
                                   Стажёр
                                 </span>
@@ -2545,39 +3285,31 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                           </td>
                           <td
                             className={`px-4 text-center text-xs font-semibold bg-[#B7E4C7] text-[#0F5132] tabular-nums whitespace-nowrap ${
-                              urmConfig.isSupervisorReader ? 'border-r border-[#DFE2E8]' : ''
+                              effectiveIsSupervisor ? 'border-r border-[#DFE2E8]' : ''
                             }`}
                           >
-                            {urmConfig.isSupervisorReader ? (
+                            {effectiveIsSupervisor ? (
                               <input
-                                type="number"
-                                min={1}
-                                value={plan100}
-                                onChange={(e) => {
-                                  const nextPlan = Math.max(1, Number(e.target.value) || 1);
-                                  updateAndSaveGroupKpiTargets({
-                                    ...groupKpiTargets,
-                                    employees: {
-                                      ...groupKpiTargets.employees,
-                                      [row.key]: {
-                                        ...currentOverride,
-                                        monthlyPlan: nextPlan,
-                                      },
-                                    },
-                                  });
-                                }}
+                                type="text"
+                                inputMode="numeric"
+                                maxLength={5}
+                                value={getNormNumericInputValue(`plan:${row.key}`, plan100)}
+                                onChange={(e) =>
+                                  handleNormPlanChange(row.key, currentOverride, e.target.value)
+                                }
+                                onBlur={() => handleNormPlanBlur(row.key, currentOverride)}
                                 className="w-20 h-6 px-2 rounded-md bg-white/95 focus:bg-white border border-[#D5D8DD] focus:border-[#0077FF] focus:ring-1 focus:ring-[#0077FF]/30 text-center text-xs font-bold text-[#1D2023] tabular-nums focus:outline-none transition-all"
                               />
                             ) : (
                               plan100
                             )}
                           </td>
-                          {urmConfig.isSupervisorReader && (
+                          {effectiveIsSupervisor && (
                             <td className="px-3 text-center whitespace-nowrap">
                               <button
                                 type="button"
                                 onClick={() => {
-                                  updateAndSaveGroupKpiTargets({
+                                  updateNormTargetsDraft({
                                     ...groupKpiTargets,
                                     employees: {
                                       ...groupKpiTargets.employees,
@@ -2612,12 +3344,12 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                       </td>
                       <td
                         className={`px-5 text-center text-xs font-bold text-[#1D2023] tabular-nums whitespace-nowrap ${
-                          urmConfig.isSupervisorReader ? 'border-r border-[#DFE2E8]' : ''
+                          effectiveIsSupervisor ? 'border-r border-[#DFE2E8]' : ''
                         }`}
                       >
                         {monthlyPlanData.totalPlan}
                       </td>
-                      {urmConfig.isSupervisorReader && <td className="px-3" />}
+                      {effectiveIsSupervisor && <td className="px-3" />}
                     </tr>
                   </tfoot>
                 </table>
@@ -2770,6 +3502,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                         }
 
                         if (col.id === 'phone') {
+                          const displayPhone = row ? getDisplayPhoneForViewer(row) : '';
                           return (
                             <td
                               key={`cell-${rowIndex}-${col.id}`}
@@ -2781,13 +3514,13 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                     type="button"
                                     onClick={() => handleCopyPhone(row)}
                                     title="Нажмите на номер, чтобы скопировать"
-                                    className={`inline-flex items-center gap-1 text-left text-xs font-semibold transition-colors cursor-pointer font-mts-compact ${
+                                    className={`inline-flex items-center gap-1 text-left text-xs font-semibold transition-colors cursor-pointer font-mts-compact tabular-nums ${
                                       copiedPhoneId === row.id
                                         ? 'text-[#109E59]'
                                         : 'text-[#1D2023] hover:text-[#0077FF]'
                                     }`}
                                   >
-                                    <span>{row.phone}</span>
+                                    <span>{displayPhone}</span>
                                     {copiedPhoneId === row.id && (
                                       <Check className="w-3.5 h-3.5 text-[#109E59] shrink-0" />
                                     )}
@@ -2913,23 +3646,24 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                         }
 
                         if (col.id === 'link') {
+                          const displayLink = row ? getDisplayLinkForViewer(row) : '';
                           return (
                             <td
                               key={`cell-${rowIndex}-${col.id}`}
                               className="px-2.5 py-1.5 text-xs font-normal text-[#1D2023] border-r border-[#EEF0F4] align-middle font-mts-compact"
                             >
-                              {row && row.link ? (
+                              {row && displayLink ? (
                                 <button
                                   type="button"
                                   onClick={() => handleCopyLink(row)}
-                                  title={`Нажмите на ссылку, чтобы скопировать: ${row.link}`}
+                                  title={`Нажмите на ссылку, чтобы скопировать: ${displayLink}`}
                                   className={`w-full text-left truncate text-xs transition-colors cursor-pointer flex items-center gap-1 min-w-0 font-mts-compact ${
                                     copiedRowId === row.id
                                       ? 'text-[#109E59] font-semibold'
                                       : 'text-[#656F7D] hover:text-[#0077FF] font-normal'
                                   }`}
                                 >
-                                  <span className="truncate">{row.link}</span>
+                                  <span className="truncate">{displayLink}</span>
                                   {copiedRowId === row.id && (
                                     <Check className="w-3.5 h-3.5 text-[#109E59] shrink-0" />
                                   )}
@@ -2975,15 +3709,17 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                           <span>Вернуть в очередь</span>
                                         </button>
                                       )}
-                                    <button
-                                      type="button"
-                                      onClick={() => onDeleteRecord?.(row.id)}
-                                      title="Удалить запись"
-                                      aria-label="Удалить запись"
-                                      className="w-6 h-6 rounded-lg text-[#9AA3AF] hover:text-[#E30613] hover:bg-[#F2F3F7] flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                                    >
-                                      <X className="w-3.5 h-3.5 stroke-[1.75]" />
-                                    </button>
+                                    {effectiveIsSupervisor && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setPendingDeleteRow(row)}
+                                        title="Удалить запись"
+                                        aria-label="Удалить запись"
+                                        className="w-6 h-6 rounded-lg text-[#9AA3AF] hover:text-[#E30613] hover:bg-[#F2F3F7] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                                      >
+                                        <X className="w-3.5 h-3.5 stroke-[1.75]" />
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
                               ) : null}
@@ -3005,49 +3741,26 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
             </div>
             )
           ) : (
-            /* 100% КАПСУЛЬНАЯ АНАЛИТИКА МТС (ЖЕЛОБА ПО ЧАСАМ + КОЛЬЦО СТРУКТУРЫ СМЕНЫ) */
+            /* АНАЛИТИКА МТС: 4 KPI-КАРТОЧКИ + ДИНАМИКА ЗВОНКОВ + КОЛЬЦО СТРУКТУРЫ */
             <div className="flex-1 w-full h-full overflow-y-auto overscroll-contain bg-[#F4F5F7] p-4 sm:p-5 flex flex-col gap-3.5 font-mts-compact">
               {(() => {
-                const currentMetricObj =
-                  CHART_METRICS.find((m) => m.id === activeMetric) || CHART_METRICS[0];
-                const values = chartData.map((d) => d[activeMetric]);
-                const rawMax = Math.max(...values, 4);
-                const yAxisMax = Math.ceil(rawMax * 1.15);
+                const {
+                  periodSaved,
+                  periodMnp,
+                  periodCallback,
+                  periodAuto,
+                  periodRefused,
+                  periodUnreachableTotal,
+                  periodLosses,
+                  periodTotalCalls,
+                  conversionPct,
+                } = chartSummary;
 
-                const selectedIdx =
-                  hoveredPointIdx !== null && hoveredPointIdx < chartData.length
-                    ? hoveredPointIdx
-                    : Math.min(2, chartData.length - 1);
-                const selectedPoint = chartData[selectedIdx] || chartData[0];
-
-                // Итоги за выбранный период
-                const periodSaved = chartData.reduce((acc, d) => acc + d.saved, 0);
-                const periodMnp = chartData.reduce((acc, d) => acc + d.mnp, 0);
-                const periodCallback = chartData.reduce((acc, d) => acc + d.callback, 0);
-                const periodAuto = chartData.reduce((acc, d) => acc + d.auto, 0);
-                const periodUnreachableCallback = chartData.reduce(
-                  (acc, d) => acc + d.unreachableCallback,
-                  0
-                );
-                const periodUnreachableAuto = chartData.reduce(
-                  (acc, d) => acc + d.unreachableAuto,
-                  0
-                );
-                const periodRefused = chartData.reduce((acc, d) => acc + d.refused, 0);
-                const periodTotalCalls =
-                  periodSaved +
-                  periodRefused +
-                  periodUnreachableCallback +
-                  periodUnreachableAuto;
-
-                const conversionPct =
-                  periodTotalCalls > 0 ? Math.round((periodSaved / periodTotalCalls) * 100) : 0;
-
-                const periodUnreachableTotal =
-                  periodUnreachableCallback + periodUnreachableAuto;
+                const groupTargetPct = groupKpiTargets.regular.target;
                 const totalAll = Math.max(1, periodTotalCalls);
-                const rawSegs: {
-                  id: string;
+
+                const legendLayers: {
+                  id: 'mnp' | 'callback' | 'auto' | 'unreachable' | 'refused';
                   metricId: ChartMetricId;
                   label: string;
                   count: number;
@@ -3059,7 +3772,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                     metricId: 'mnp',
                     label: 'MNP сразу',
                     count: periodMnp,
-                    pct: Math.round((periodMnp / totalAll) * 100),
+                    pct: periodTotalCalls > 0 ? Math.round((periodMnp / totalAll) * 100) : 0,
                     color: '#109E59',
                   },
                   {
@@ -3067,7 +3780,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                     metricId: 'callback',
                     label: 'По времени',
                     count: periodCallback,
-                    pct: Math.round((periodCallback / totalAll) * 100),
+                    pct: periodTotalCalls > 0 ? Math.round((periodCallback / totalAll) * 100) : 0,
                     color: '#0077FF',
                   },
                   {
@@ -3075,30 +3788,33 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                     metricId: 'auto',
                     label: 'Авто',
                     count: periodAuto,
-                    pct: Math.round((periodAuto / totalAll) * 100),
-                    color: '#8B5CF6',
-                  },
-                  {
-                    id: 'refused',
-                    metricId: 'refused',
-                    label: 'Отказы',
-                    count: periodRefused,
-                    pct: Math.round((periodRefused / totalAll) * 100),
-                    color: '#FF0032',
+                    pct: periodTotalCalls > 0 ? Math.round((periodAuto / totalAll) * 100) : 0,
+                    color: '#6366F1',
                   },
                   {
                     id: 'unreachable',
                     metricId: 'unreachable',
                     label: 'Недозвон',
                     count: periodUnreachableTotal,
-                    pct: Math.round((periodUnreachableTotal / totalAll) * 100),
+                    pct:
+                      periodTotalCalls > 0
+                        ? Math.round((periodUnreachableTotal / totalAll) * 100)
+                        : 0,
                     color: '#F59E0B',
+                  },
+                  {
+                    id: 'refused',
+                    metricId: 'refused',
+                    label: 'Отказ',
+                    count: periodRefused,
+                    pct: periodTotalCalls > 0 ? Math.round((periodRefused / totalAll) * 100) : 0,
+                    color: '#E30613',
                   },
                 ];
 
                 let runningExactPct = 0;
-                const segs = rawSegs.map((s) => {
-                  const exactPct = (s.count / totalAll) * 100;
+                const segs = legendLayers.map((s) => {
+                  const exactPct = periodTotalCalls > 0 ? (s.count / totalAll) * 100 : 0;
                   const startExactPct = runningExactPct;
                   const midExactPct = startExactPct + exactPct / 2;
                   runningExactPct += exactPct;
@@ -3111,128 +3827,264 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                   };
                 });
 
-                // Увеличенное на 10% кольцо в состоянии по умолчанию (было r=64, inner=55, stroke=18 -> стало r=70.5, inner=60.5, stroke=20)
-                const donutR = 70.5;
+                const getSlotVisibleTotal = (d: ChartDataPoint) =>
+                  (visibleChartLayers.mnp ? d.mnp : 0) +
+                  (visibleChartLayers.callback ? d.callback : 0) +
+                  (visibleChartLayers.auto ? d.auto : 0) +
+                  (visibleChartLayers.unreachable ? d.unreachable : 0) +
+                  (visibleChartLayers.refused ? d.refused : 0);
 
-                const maxSlotCalls = Math.max(...chartData.map((d) => d.totalCalls), 5);
-                const scaleMaxCalls = Math.ceil(maxSlotCalls * 1.12);
-                const scaleMaxActive = scaleMaxCalls;
+                const maxVisibleCalls = Math.max(
+                  ...chartData.map((d) => getSlotVisibleTotal(d)),
+                  4
+                );
+                const maxAxisValue =
+                  maxVisibleCalls <= 4
+                    ? 4
+                    : Math.ceil((maxVisibleCalls * 1.08) / 4) * 4;
                 const guideSteps = [1, 0.75, 0.5, 0.25, 0];
+
+                const donutR = 68;
+
+                const allFiveVisible =
+                  visibleChartLayers.mnp &&
+                  visibleChartLayers.callback &&
+                  visibleChartLayers.auto &&
+                  visibleChartLayers.unreachable &&
+                  visibleChartLayers.refused;
+
+                const isSingleIsolated = (
+                  key: 'mnp' | 'callback' | 'auto' | 'unreachable' | 'refused'
+                ) => {
+                  const keys: ('mnp' | 'callback' | 'auto' | 'unreachable' | 'refused')[] = [
+                    'mnp',
+                    'callback',
+                    'auto',
+                    'unreachable',
+                    'refused',
+                  ];
+                  return keys.every((k) => (k === key ? visibleChartLayers[k] : !visibleChartLayers[k]));
+                };
+
+                const toggleIsolateLayer = (
+                  key: 'mnp' | 'callback' | 'auto' | 'unreachable' | 'refused',
+                  metricId: ChartMetricId
+                ) => {
+                  if (isSingleIsolated(key)) {
+                    setVisibleChartLayers({
+                      mnp: true,
+                      callback: true,
+                      auto: true,
+                      unreachable: true,
+                      refused: true,
+                    });
+                    setEqualizerStacked(true);
+                  } else {
+                    setVisibleChartLayers({
+                      mnp: key === 'mnp',
+                      callback: key === 'callback',
+                      auto: key === 'auto',
+                      unreachable: key === 'unreachable',
+                      refused: key === 'refused',
+                    });
+                    setActiveMetric(metricId);
+                    setEqualizerStacked(false);
+                  }
+                };
 
                 return (
                   <>
-                    {/* ОСНОВНОЙ ДАШБОРД ИЗ 2 БЛОКОВ (Вариант 1.А): ДИНАМИКА ЗВОНКОВ СЛЕВА + ИТОГИ ПО КАТЕГОРИЯМ СПРАВА */}
-                    <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3.5 min-h-[360px]">
+                    {/* 4 ИТОГОВЫЕ KPI-КАРТОЧКИ НАД ГРАФИКОМ (в стиле KpiDashboard без внешней подложки) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 items-stretch">
+                      {/* 1. Всего звонков */}
+                      <div className="bg-white rounded-3xl p-5 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between gap-2.5">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-[#626C77]">
+                          Всего звонков
+                        </span>
+                        <div className="text-3xl font-bold text-[#1D2023] tracking-tight font-mts-compact tabular-nums leading-none">
+                          {periodTotalCalls}
+                        </div>
+                        <div className="pt-2 border-t border-[#F1F3F5] text-xs text-[#8C95A0] truncate">
+                          За выбранный период
+                        </div>
+                      </div>
+
+                      {/* 2. Сохранено */}
+                      <div className="bg-white rounded-3xl p-5 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between gap-2.5">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-[#626C77]">
+                          Сохранено
+                        </span>
+                        <div className="text-3xl font-bold text-[#1D2023] tracking-tight font-mts-compact tabular-nums leading-none">
+                          {periodSaved}
+                        </div>
+                        <div className="pt-2 border-t border-[#F1F3F5] text-xs text-[#8C95A0] truncate">
+                          Удержано клиентов
+                        </div>
+                      </div>
+
+                      {/* 3. Конверсия */}
+                      <div className="bg-white rounded-3xl p-5 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between gap-2.5">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-[#626C77]">
+                          Конверсия
+                        </span>
+                        <div className="text-3xl font-bold text-[#1D2023] tracking-tight font-mts-compact tabular-nums leading-none">
+                          {conversionPct}%
+                        </div>
+                        <div className="pt-2 border-t border-[#F1F3F5] text-xs text-[#8C95A0] tabular-nums truncate">
+                          Цель: {groupTargetPct}%
+                        </div>
+                      </div>
+
+                      {/* 4. Не сохранено */}
+                      <div className="bg-white rounded-3xl p-5 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between gap-2.5">
+                        <span className="text-[11px] font-bold uppercase tracking-wider text-[#626C77]">
+                          Не сохранено
+                        </span>
+                        <div className="text-3xl font-bold text-[#1D2023] tracking-tight font-mts-compact tabular-nums leading-none">
+                          {periodLosses}
+                        </div>
+                        <div className="pt-2 border-t border-[#F1F3F5] text-xs text-[#8C95A0] tabular-nums truncate">
+                          Отказ: {periodRefused} · Недозвон: {periodUnreachableTotal}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* ОСНОВНОЙ ДАШБОРД: ДИНАМИКА ЗВОНКОВ СЛЕВА + ИТОГИ ПО КАТЕГОРИЯМ СПРАВА */}
+                    <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3.5 min-h-[380px]">
                       {/* ЛЕВАЯ КАРТОЧКА (8 колонок): Динамика звонков */}
                       <div
                         className={`lg:col-span-8 relative ${
-                          hoveredBarSegment ? 'z-30' : 'z-20'
-                        } bg-white rounded-3xl border border-[#EBECEF] shadow-mts-card p-5 flex flex-col justify-between`}
+                          hoveredBarSlotIdx !== null ? 'z-30' : 'z-20'
+                        } bg-white rounded-3xl border border-[#EBECEF] shadow-mts-card p-5 flex flex-col justify-between gap-3`}
                       >
-                        {/* Шапка карточки: Лаконичный заголовок без лишней подписи + Переключатель режима + Период */}
+                        {/* Шапка карточки: Заголовок + Индикатор среза + Период */}
                         <div className="flex flex-wrap items-center justify-between gap-2.5">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className="w-2.5 h-2.5 rounded-full transition-colors duration-300"
-                              style={{
-                                backgroundColor: equalizerStacked
-                                  ? '#1D2023'
-                                  : currentMetricObj.color,
-                              }}
-                            />
-                            <h3 className="text-base font-bold text-[#1D2023]">
-                              {equalizerStacked
-                                ? 'Динамика звонков'
-                                : `Динамика: ${currentMetricObj.shortLabel}`}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h3 className="text-base font-bold text-[#1D2023] font-mts-extended">
+                              Динамика звонков
                             </h3>
+                            {!allFiveVisible && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setVisibleChartLayers({
+                                    mnp: true,
+                                    callback: true,
+                                    auto: true,
+                                    unreachable: true,
+                                    refused: true,
+                                  });
+                                  setEqualizerStacked(true);
+                                }}
+                                className="px-2.5 py-0.5 rounded-lg bg-[#F4F5F7] hover:bg-[#EAECEF] text-[11px] font-semibold text-[#1D2023] transition-colors cursor-pointer"
+                              >
+                                Показать все
+                              </button>
+                            )}
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-2 ml-auto">
-                            {/* Переключатель режима: Все слои или Выбранный показатель */}
-                            <div className="inline-flex items-center bg-[#F2F3F7] p-1 rounded-full border border-[#E4E7EC]">
+                          {/* Капсула выбора периода: День / Неделя / Месяц / Год (синхронизирована с фильтрами) */}
+                          <div className="inline-flex items-center bg-[#F2F3F7] p-1 rounded-full border border-[#E4E7EC] ml-auto">
+                            {(
+                              [
+                                { id: 'day', label: 'День' },
+                                { id: 'week', label: 'Неделя' },
+                                { id: 'month', label: 'Месяц' },
+                                { id: 'year', label: 'Год' },
+                              ] as const
+                            ).map((p) => (
                               <button
+                                key={p.id}
                                 type="button"
                                 onClick={() => {
-                                  if (!equalizerStacked) {
-                                    setEqualizerStacked(true);
+                                  if (p.id === 'day') {
+                                    if (activePreset !== 'today' && activePreset !== 'yesterday') {
+                                      handleSelectPreset('today');
+                                    } else {
+                                      setChartPeriod('day');
+                                    }
+                                  } else if (p.id === 'week') {
+                                    handleSelectPreset('week');
+                                  } else if (p.id === 'month') {
+                                    handleSelectPreset('month');
+                                  } else {
+                                    const nowDay = startOfDay(new Date());
+                                    setActivePreset('custom');
+                                    setStartDate(new Date(nowDay.getFullYear(), 0, 1));
+                                    setEndDate(nowDay);
+                                    setChartPeriod('year');
                                   }
+                                  setHoveredPointIdx(null);
+                                  setHoveredBarSlotIdx(null);
                                 }}
                                 className={`h-7 px-3 rounded-full text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                                  equalizerStacked
-                                    ? 'bg-white text-[#1D2023] shadow-2xs'
+                                  chartPeriod === p.id
+                                    ? 'bg-[#1D2023] text-white shadow-2xs'
                                     : 'text-[#626C77] hover:text-[#1D2023]'
                                 }`}
                               >
-                                Все типы слоями
+                                {p.label}
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (equalizerStacked) {
-                                    setEqualizerStacked(false);
-                                  }
-                                }}
-                                className={`h-7 px-3 rounded-full text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                                  !equalizerStacked
-                                    ? 'bg-white text-[#1D2023] shadow-2xs'
-                                    : 'text-[#626C77] hover:text-[#1D2023]'
-                                }`}
-                              >
-                                Только «{currentMetricObj.shortLabel}»
-                              </button>
-                            </div>
-
-                            {/* Капсула выбора периода: День / Неделя / Месяц / Год */}
-                            <div className="inline-flex items-center bg-[#F2F3F7] p-1 rounded-full border border-[#E4E7EC]">
-                              {(
-                                [
-                                  { id: 'day', label: 'День' },
-                                  { id: 'week', label: 'Неделя' },
-                                  { id: 'month', label: 'Месяц' },
-                                  { id: 'year', label: 'Год' },
-                                ] as const
-                              ).map((p) => (
-                                <button
-                                  key={p.id}
-                                  type="button"
-                                  onClick={() => {
-                                    setChartPeriod(p.id);
-                                    setHoveredPointIdx(2);
-                                  }}
-                                  className={`h-7 px-3 rounded-full text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
-                                    chartPeriod === p.id
-                                      ? 'bg-[#1D2023] text-white shadow-2xs'
-                                      : 'text-[#626C77] hover:text-[#1D2023]'
-                                  }`}
-                                >
-                                  {p.label}
-                                </button>
-                              ))}
-                            </div>
+                            ))}
                           </div>
                         </div>
 
-                        {/* Рабочая область с вертикальными столбцами и шкалой */}
-                        <div className="relative flex-1 flex items-stretch pt-5 pb-2 min-h-[225px]">
-                          {/* Левая ось значений + фоновые направляющие линии */}
-                          <div className="w-8 flex flex-col justify-between pb-7 pt-7 pr-2 text-right select-none shrink-0">
+                        {/* Постоянная интерактивная легенда под заголовком «Динамика звонков» */}
+                        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+                          {legendLayers.map((layer) => {
+                            const isLayerActive = visibleChartLayers[layer.id];
+                            return (
+                              <button
+                                key={layer.id}
+                                type="button"
+                                onMouseEnter={() => setHoveredChartCategory(layer.id)}
+                                onMouseLeave={() => setHoveredChartCategory(null)}
+                                onClick={() => {
+                                  setVisibleChartLayers((prev) => ({
+                                    ...prev,
+                                    [layer.id]: !prev[layer.id],
+                                  }));
+                                  setEqualizerStacked(true);
+                                }}
+                                className={`inline-flex items-center gap-2 text-[13px] font-medium cursor-pointer select-none transition-opacity ${
+                                  isLayerActive
+                                    ? 'text-[#1D2023] opacity-100 hover:opacity-80'
+                                    : 'text-[#969FA8] opacity-40 hover:opacity-65 line-through'
+                                }`}
+                              >
+                                <span
+                                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                                  style={{ backgroundColor: layer.color }}
+                                />
+                                <span>{layer.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        {/* Рабочая область с вертикальными капсулами и шкалой */}
+                        <div className="relative flex-1 flex items-stretch pt-3 pb-6 min-h-[308px]">
+                          {/* Левая ось значений, строго привязанная к линиям сетки */}
+                          <div className="w-8 relative mt-8 mb-7 pr-2 select-none shrink-0">
                             {guideSteps.map((st) => (
                               <span
                                 key={`axis-val-${st}`}
-                                className="text-[11px] font-medium text-[#8C95A0] tabular-nums leading-none"
+                                style={{ top: `${(1 - st) * 100}%` }}
+                                className="absolute right-2 -translate-y-1/2 text-[11px] font-medium text-[#8C95A0] tabular-nums leading-none"
                               >
-                                {Math.round(st * scaleMaxActive)}
+                                {Math.round(st * maxAxisValue)}
                               </span>
                             ))}
                           </div>
 
                           <div className="relative flex-1 flex flex-col">
-                            {/* Тонкие горизонтальные линии сетки позади столбцов */}
-                            <div className="absolute inset-x-0 top-7 bottom-7 flex flex-col justify-between pointer-events-none">
+                            {/* Горизонтальные направляющие линии сетки */}
+                            <div className="absolute inset-x-0 top-8 bottom-7 pointer-events-none">
                               {guideSteps.map((st) => (
                                 <div
                                   key={`guide-line-${st}`}
-                                  className={`w-full border-t ${
+                                  style={{ top: `${(1 - st) * 100}%` }}
+                                  className={`absolute inset-x-0 border-t ${
                                     st === 0
                                       ? 'border-[#D5D8DD]'
                                       : 'border-dashed border-[#EEF0F4]'
@@ -3241,305 +4093,235 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                               ))}
                             </div>
 
-                            {/* Сетка вертикальных столбцов по слотам времени */}
+                            {/* Сетка столбцов по интервалам */}
                             <div
-                              className="relative z-10 flex-1 grid gap-2 sm:gap-3.5 items-stretch"
+                              className="relative z-10 flex-1 grid gap-1.5 sm:gap-2.5 items-stretch"
                               style={{
                                 gridTemplateColumns: `repeat(${chartData.length}, minmax(0, 1fr))`,
                               }}
                             >
                               {chartData.map((d, idx) => {
-                                const isSel = idx === selectedIdx;
-                                const singleVal = d[activeMetric];
+                                const visibleTotal = getSlotVisibleTotal(d);
+                                const isSlotHovered = hoveredBarSlotIdx === idx;
+                                const isSel = hoveredPointIdx === idx || isSlotHovered;
 
-                                // Единая шкала колбы (scaleMaxCalls): плавный подъём при появлении и смене периодов/состояний
-                                const totalFillPct =
-                                  d.totalCalls > 0
-                                    ? Math.max(
-                                        18,
-                                        Math.min(100, Math.round((d.totalCalls / scaleMaxCalls) * 100))
-                                      )
-                                    : 0;
-                                const singleFillPct =
-                                  singleVal > 0
-                                    ? Math.max(
-                                        18,
-                                        Math.min(100, Math.round((singleVal / scaleMaxCalls) * 100))
-                                      )
-                                    : 0;
-
-                                const targetFillPct = equalizerStacked ? totalFillPct : singleFillPct;
-                                const activeFillPct = isChartAnimatedIn ? targetFillPct : 0;
-
-                                // Все 5 сегментов всегда остаются в DOM для плавного перехода между периодами и состояниями без рывков
-                                const allBarSegments = [
+                                const barSegments = [
                                   {
-                                    key: 'refused',
-                                    label: 'Отказы',
-                                    count: d.refused,
-                                    color: '#FF0032',
+                                    key: 'refused' as const,
+                                    label: 'Отказ',
+                                    count: visibleChartLayers.refused ? d.refused : 0,
+                                    rawCount: d.refused,
+                                    color: '#E30613',
                                   },
                                   {
-                                    key: 'unreachable',
+                                    key: 'unreachable' as const,
                                     label: 'Недозвон',
-                                    count: d.unreachableAuto + d.unreachableCallback,
+                                    count: visibleChartLayers.unreachable ? d.unreachable : 0,
+                                    rawCount: d.unreachable,
                                     color: '#F59E0B',
                                   },
                                   {
-                                    key: 'auto',
+                                    key: 'auto' as const,
                                     label: 'Авто',
-                                    count: d.auto,
-                                    color: '#8B5CF6',
+                                    count: visibleChartLayers.auto ? d.auto : 0,
+                                    rawCount: d.auto,
+                                    color: '#6366F1',
                                   },
                                   {
-                                    key: 'callback',
+                                    key: 'callback' as const,
                                     label: 'По времени',
-                                    count: d.callback,
+                                    count: visibleChartLayers.callback ? d.callback : 0,
+                                    rawCount: d.callback,
                                     color: '#0077FF',
                                   },
                                   {
-                                    key: 'mnp',
+                                    key: 'mnp' as const,
                                     label: 'MNP сразу',
-                                    count: d.mnp,
-                                    color: '#10B981',
+                                    count: visibleChartLayers.mnp ? d.mnp : 0,
+                                    rawCount: d.mnp,
+                                    color: '#109E59',
                                   },
                                 ];
-
-                                const activeSegIndices = allBarSegments
-                                  .map((seg, sIdx) => (seg.count > 0 ? sIdx : -1))
-                                  .filter((sIdx) => sIdx !== -1);
-                                const lastActiveSegIdx =
-                                  activeSegIndices.length > 0
-                                    ? activeSegIndices[activeSegIndices.length - 1]
-                                    : -1;
-
-                                const showTooltipOnLeft = idx >= chartData.length - 2;
-                                const isSlotHovered = hoveredBarSegment?.slotIdx === idx;
-                                const isSingleHovered =
-                                  !equalizerStacked &&
-                                  isSlotHovered &&
-                                  hoveredBarSegment?.key === activeMetric;
+                                const visibleSegments = barSegments.filter((seg) => seg.count > 0);
+                                const showTooltipOnLeft = idx >= Math.floor(chartData.length / 2);
+                                const isConvGreen =
+                                  d.totalCalls > 0 && d.conversion >= groupTargetPct;
+                                const slotDenominator = Math.max(1, d.totalCalls);
 
                                 return (
                                   <div
-                                    key={`eq-slot-${idx}`}
-                                    onMouseEnter={() => setHoveredPointIdx(idx)}
+                                    key={`bar-slot-${d.label}-${idx}`}
+                                    onMouseEnter={() => {
+                                      setHoveredPointIdx(idx);
+                                      setHoveredBarSlotIdx(idx);
+                                    }}
+                                    onMouseLeave={() => {
+                                      setHoveredBarSlotIdx(null);
+                                      setHoveredBarCapsuleKey(null);
+                                    }}
                                     onClick={() => setHoveredPointIdx(idx)}
-                                    className={`h-full flex flex-col items-center justify-between cursor-pointer group relative ${
+                                    className={`h-full flex flex-col items-center cursor-pointer group relative ${
                                       isSlotHovered ? 'z-50' : isSel ? 'z-20' : 'z-10'
                                     }`}
                                   >
-                                    {/* Верхний бейдж над желобом */}
-                                    <div className="h-6 flex items-center justify-center">
-                                      {isSel ? (
-                                        <span className="px-2.5 py-0.5 rounded-full bg-[#1D2023] text-white text-[11px] font-bold tabular-nums whitespace-nowrap shadow-xs">
-                                          {equalizerStacked ? `${d.totalCalls} зв.` : singleVal} ·{' '}
-                                          {d.conversion}%
+                                    {/* Надпись над столбцом: всего звонков и % конверсии с верхним отступом */}
+                                    <div className="h-8 shrink-0 pb-1 flex items-center justify-center px-0.5">
+                                      {d.totalCalls > 0 ? (
+                                        <span className="inline-flex items-center gap-0.5 text-[10px] sm:text-[11px] font-bold tabular-nums whitespace-nowrap leading-none">
+                                          <span className="text-[#1D2023]">{d.totalCalls} зв.</span>
+                                          <span className="text-[#8C95A0]">·</span>
+                                          <span
+                                            className={
+                                              isConvGreen ? 'text-[#109E59]' : 'text-[#626C77]'
+                                            }
+                                          >
+                                            {d.conversion}%
+                                          </span>
                                         </span>
                                       ) : (
-                                        <span className="text-xs font-bold text-[#626C77] group-hover:text-[#1D2023] tabular-nums transition-colors">
-                                          {equalizerStacked ? d.totalCalls : singleVal}
+                                        <span className="text-[11px] font-medium text-[#B0B7C0] tabular-nums">
+                                          0
                                         </span>
                                       )}
                                     </div>
 
-                                    {/* Вертикальный серый желоб МТС (строго внутри колбы, без вылетов вбок) */}
-                                    <div
-                                      className={`w-9 sm:w-11 flex-1 my-1 rounded-full p-1 flex flex-col justify-end relative transition-colors duration-200 ${
-                                        isSlotHovered ? 'z-50' : 'z-10'
-                                      } ${
-                                        isSel
-                                          ? 'bg-[#E6E8EE]'
-                                          : 'bg-[#F2F3F7] group-hover:bg-[#EAECEF]'
-                                      }`}
-                                    >
-                                      {/* Контейнер высоты заполнения капсулы (Вариант А: упругий гидродинамический уровень с перехлёстом 3–4% + 100% полукруглая шапка) */}
+                                    {/* Капсульный трек столбца: строго от линии 0 до максимума шкалы */}
+                                    <div className="flex-1 min-h-[212px] w-full flex items-end justify-center relative">
                                       <div
-                                        style={{
-                                          height: `${activeFillPct}%`,
-                                          minHeight: activeFillPct > 0 ? '36px' : '0px',
-                                          transition: `height 560ms cubic-bezier(0.34, 1.44, 0.64, 1) ${idx * 16}ms, min-height 560ms cubic-bezier(0.34, 1.44, 0.64, 1) ${idx * 16}ms`,
-                                        }}
-                                        onMouseEnter={() => {
-                                          if (!equalizerStacked && singleVal > 0) {
-                                            setHoveredBarSegment({
-                                              slotIdx: idx,
-                                              key: activeMetric,
-                                              label: currentMetricObj.shortLabel,
-                                              count: singleVal,
-                                              color: currentMetricObj.color,
-                                            });
-                                          }
-                                        }}
-                                        onMouseLeave={() => {
-                                          if (!equalizerStacked) {
-                                            setHoveredBarSegment(null);
-                                          }
-                                        }}
-                                        className={`relative w-full rounded-full flex flex-col justify-end ${
-                                          isSlotHovered ? 'z-50' : 'z-10'
+                                        className={`w-full max-w-[38px] sm:max-w-[42px] h-full bg-[#F4F5F7] rounded-full flex flex-col justify-end gap-[3px] overflow-hidden transition-all duration-200 ${
+                                          isSlotHovered ? 'ring-2 ring-[#1D2023]/15' : ''
                                         }`}
                                       >
-                                        {/* Маска капсулы: в режиме одного показателя overflow-hidden даёт 100% полукруглую шапку, а в режиме слоёв overflow-visible позволяет выноске стоять строго напротив своей цветной капли */}
-                                        <div
-                                          className={`relative w-full h-full rounded-full ${
-                                            equalizerStacked ? 'overflow-visible' : 'overflow-hidden'
-                                          } flex flex-col justify-end`}
-                                          style={{
-                                            boxShadow: equalizerStacked
-                                              ? 'none'
-                                              : 'inset 0 2.5px 5px rgba(255, 255, 255, 0.45), inset 0 -3px 6px rgba(0, 0, 0, 0.10)',
-                                            transition: 'box-shadow 420ms ease',
-                                          }}
-                                        >
-                                          {/* Вариант А: Внутренний купольный мениск поверхностного натяжения и продольный стеклянный блик колбы (в режиме единого столба воды) */}
-                                          <div
-                                            aria-hidden="true"
-                                            className="pointer-events-none absolute inset-x-1 top-0.5 h-3.5 rounded-t-full z-20 transition-opacity duration-350"
-                                            style={{
-                                              opacity: !equalizerStacked && activeFillPct > 0 ? 1 : 0,
-                                              background:
-                                                'radial-gradient(ellipse at 50% 18%, rgba(255, 255, 255, 0.58) 0%, rgba(255, 255, 255, 0.22) 55%, rgba(255, 255, 255, 0) 100%)',
-                                            }}
-                                          />
-                                          <div
-                                            aria-hidden="true"
-                                            className="pointer-events-none absolute left-1.5 top-2 bottom-2 w-1 rounded-full z-20 transition-opacity duration-350"
-                                            style={{
-                                              opacity: !equalizerStacked && activeFillPct > 0 ? 0.32 : 0,
-                                              background:
-                                                'linear-gradient(180deg, rgba(255, 255, 255, 0.85) 0%, rgba(255, 255, 255, 0.25) 65%, rgba(255, 255, 255, 0) 100%)',
-                                            }}
-                                          />
+                                        {visibleSegments.map((seg) => {
+                                          const segPct = Math.min(
+                                            100,
+                                            (seg.count / maxAxisValue) * 100
+                                          );
+                                          const gapSubtractPx =
+                                            visibleSegments.length > 1
+                                              ? ((visibleSegments.length - 1) * 3 * seg.count) /
+                                                Math.max(1, visibleTotal)
+                                              : 0;
+                                          const capsuleKey = `${idx}-${seg.key}`;
+                                          const isCapsuleHovered = hoveredBarCapsuleKey === capsuleKey;
+                                          const activeHighlightCategory =
+                                            hoveredChartCategory || hoveredDonutSegment?.key || null;
 
-                                          {allBarSegments.map((seg, segIdx) => {
-                                            const hasCount = seg.count > 0;
-                                            const isLastActive = segIdx === lastActiveSegIdx;
-                                            const isThisSegHovered =
-                                              equalizerStacked &&
-                                              isSlotHovered &&
-                                              hoveredBarSegment?.key === seg.key;
+                                          let capsuleOpacityClass = 'opacity-75';
+                                          if (activeHighlightCategory) {
+                                            capsuleOpacityClass =
+                                              activeHighlightCategory === seg.key
+                                                ? 'opacity-100'
+                                                : 'opacity-40';
+                                          } else if (isCapsuleHovered) {
+                                            capsuleOpacityClass = 'opacity-100';
+                                          } else if (isSlotHovered) {
+                                            capsuleOpacityClass = hoveredBarCapsuleKey
+                                              ? 'opacity-85'
+                                              : 'opacity-100';
+                                          }
 
-                                            // Вариант В: Капиллярное слияние и разделение капель с упругим пружинящим импульсом
-                                            const segMarginBottom =
-                                              !hasCount || isLastActive
-                                                ? '0px'
-                                                : equalizerStacked
-                                                ? '4px'
-                                                : '-1px';
-
-                                            return (
-                                              <div
-                                                key={seg.key}
-                                                style={{
-                                                  flexGrow: hasCount ? seg.count : 0,
-                                                  minHeight:
-                                                    hasCount && equalizerStacked && isChartAnimatedIn
-                                                      ? '10px'
-                                                      : '0px',
-                                                  opacity: hasCount ? 1 : 0,
-                                                  backgroundColor: equalizerStacked
-                                                    ? seg.color
-                                                    : currentMetricObj.color,
-                                                  borderRadius: equalizerStacked ? '9999px' : '0px',
-                                                  marginBottom: segMarginBottom,
-                                                  boxShadow:
-                                                    equalizerStacked && hasCount
-                                                      ? isThisSegHovered
-                                                        ? 'inset 0 2.5px 4px rgba(255, 255, 255, 0.55), inset 0 -1.5px 3px rgba(0, 0, 0, 0.12), 0 0 0 1.5px rgba(255, 255, 255, 0.85)'
-                                                        : 'inset 0 2px 3.5px rgba(255, 255, 255, 0.38), inset 0 -1.5px 3px rgba(0, 0, 0, 0.08)'
-                                                      : 'none',
-                                                  pointerEvents: hasCount ? 'auto' : 'none',
-                                                  transition:
-                                                    'flex-grow 520ms cubic-bezier(0.34, 1.44, 0.64, 1), min-height 480ms cubic-bezier(0.34, 1.48, 0.64, 1), margin-bottom 480ms cubic-bezier(0.34, 1.48, 0.64, 1), background-color 380ms ease, border-radius 460ms cubic-bezier(0.34, 1.48, 0.64, 1), box-shadow 220ms ease, opacity 280ms ease',
-                                                }}
-                                                onMouseEnter={(e) => {
-                                                  if (!equalizerStacked || !hasCount) return;
-                                                  e.stopPropagation();
-                                                  setHoveredPointIdx(idx);
-                                                  setHoveredBarSegment({
-                                                    slotIdx: idx,
-                                                    key: seg.key,
-                                                    label: seg.label,
-                                                    count: seg.count,
-                                                    color: seg.color,
-                                                  });
-                                                }}
-                                                onMouseLeave={() => {
-                                                  if (!equalizerStacked) return;
-                                                  setHoveredBarSegment(null);
-                                                }}
-                                                className={`relative w-full ${
-                                                  isThisSegHovered ? 'z-50' : 'z-10'
-                                                }`}
-                                              >
-                                                {/* Выноска строго напротив той цветной капли, на которую наведён курсор, и поверх всех соседних колб (Скрин 1, 2) */}
-                                                {isThisSegHovered && (
-                                                  <div
-                                                    className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-[100] flex items-center ${
-                                                      showTooltipOnLeft
-                                                        ? 'right-full mr-3.5 flex-row-reverse'
-                                                        : 'left-full ml-3.5 flex-row'
-                                                    } animate-in fade-in zoom-in-95 duration-150`}
-                                                  >
-                                                    <span
-                                                      className="w-3 h-[2px] rounded-full shrink-0"
-                                                      style={{ backgroundColor: seg.color }}
-                                                    />
-                                                    <div className="bg-white rounded-2xl border border-[#DCE0E8] shadow-xl px-3.5 py-2 flex items-center gap-2 whitespace-nowrap">
-                                                      <span
-                                                        className="w-3 h-3 rounded-full border-[2.5px] shrink-0"
-                                                        style={{ borderColor: seg.color }}
-                                                      />
-                                                      <span className="text-xs font-semibold text-[#1D2023]">
-                                                        {seg.label}
-                                                      </span>
-                                                      <span className="text-sm font-black text-[#1D2023] tabular-nums ml-0.5">
-                                                        {seg.count}
-                                                      </span>
-                                                    </div>
-                                                  </div>
-                                                )}
-                                              </div>
-                                            );
-                                          })}
-                                        </div>
-
-                                        {/* Всплывающая белая карточка МТС в режиме одного цвета (всегда поверх соседних колб) */}
-                                        {isSingleHovered && (
-                                          <div
-                                            className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-[100] flex items-center ${
-                                              showTooltipOnLeft
-                                                ? 'right-full mr-3.5 flex-row-reverse'
-                                                : 'left-full ml-3.5 flex-row'
-                                            } animate-in fade-in zoom-in-95 duration-150`}
-                                          >
-                                            <span
-                                              className="w-3 h-[2px] rounded-full shrink-0"
-                                              style={{ backgroundColor: currentMetricObj.color }}
+                                          return (
+                                            <div
+                                              key={seg.key}
+                                              onMouseEnter={() => setHoveredBarCapsuleKey(capsuleKey)}
+                                              onMouseLeave={() => setHoveredBarCapsuleKey(null)}
+                                              style={{
+                                                height: isChartAnimatedIn
+                                                  ? `calc(${segPct}% - ${gapSubtractPx.toFixed(2)}px)`
+                                                  : '0%',
+                                                backgroundColor: seg.color,
+                                                transitionProperty: 'height, opacity, transform',
+                                                transitionDuration: '420ms, 200ms, 200ms',
+                                                transitionTimingFunction:
+                                                  'cubic-bezier(0.22, 1, 0.36, 1), ease, ease',
+                                                transitionDelay: `${idx * 15}ms, 0ms, 0ms`,
+                                              }}
+                                              className={`w-full rounded-full overflow-hidden transition-all duration-200 ${capsuleOpacityClass}`}
                                             />
-                                            <div className="bg-white rounded-2xl border border-[#DCE0E8] shadow-xl px-3.5 py-2 flex items-center gap-2 whitespace-nowrap">
-                                              <span
-                                                className="w-3 h-3 rounded-full border-[2.5px] shrink-0"
-                                                style={{ borderColor: currentMetricObj.color }}
-                                              />
-                                              <span className="text-xs font-semibold text-[#1D2023]">
-                                                {currentMetricObj.shortLabel}
-                                              </span>
-                                              <span className="text-sm font-black text-[#1D2023] tabular-nums ml-0.5">
-                                                {singleVal}
-                                              </span>
-                                            </div>
-                                          </div>
-                                        )}
+                                          );
+                                        })}
                                       </div>
+
+                                      {/* Popover-подсказка при наведении на столбец: для левых справа, для правых слева, без обрезания */}
+                                      {isSlotHovered && (
+                                        <div
+                                          className={`pointer-events-none absolute top-1/2 -translate-y-1/2 z-[120] w-52 bg-white rounded-2xl border border-[#DCE0E8] shadow-xl p-3 text-left animate-in fade-in zoom-in-95 duration-150 ${
+                                            showTooltipOnLeft
+                                              ? 'right-0 sm:right-full sm:mr-2.5'
+                                              : 'left-0 sm:left-full sm:ml-2.5'
+                                          }`}
+                                        >
+                                          <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-[#F1F3F6]">
+                                            <div>
+                                              <div className="text-xs font-bold text-[#1D2023]">
+                                                {d.subLabel || d.label}
+                                              </div>
+                                              <div className="text-[11px] text-[#626C77] tabular-nums">
+                                                Всего: {d.totalCalls}
+                                              </div>
+                                            </div>
+                                            <span
+                                              className={`px-2 py-0.5 rounded-lg text-[11px] font-bold tabular-nums ${
+                                                isConvGreen
+                                                  ? 'bg-emerald-50 text-[#109E59]'
+                                                  : 'bg-[#F4F5F7] text-[#1D2023]'
+                                              }`}
+                                            >
+                                              {d.conversion}%
+                                            </span>
+                                          </div>
+                                          <div className="space-y-1.5">
+                                            {[
+                                              { label: 'MNP сразу', count: d.mnp, color: '#109E59' },
+                                              {
+                                                label: 'По времени',
+                                                count: d.callback,
+                                                color: '#0077FF',
+                                              },
+                                              { label: 'Авто', count: d.auto, color: '#6366F1' },
+                                              {
+                                                label: 'Недозвон',
+                                                count: d.unreachable,
+                                                color: '#F59E0B',
+                                              },
+                                              { label: 'Отказ', count: d.refused, color: '#E30613' },
+                                            ].map((row) => {
+                                              const rowPct =
+                                                d.totalCalls > 0
+                                                  ? Math.round((row.count / slotDenominator) * 100)
+                                                  : 0;
+                                              return (
+                                                <div
+                                                  key={row.label}
+                                                  className="flex items-center justify-between text-[11px] tabular-nums"
+                                                >
+                                                  <span className="flex items-center gap-1.5 text-[#1D2023] font-medium">
+                                                    <span
+                                                      className="w-2 h-2 rounded-full shrink-0"
+                                                      style={{ backgroundColor: row.color }}
+                                                    />
+                                                    {row.label}
+                                                  </span>
+                                                  <span className="font-bold text-[#1D2023]">
+                                                    {row.count}{' '}
+                                                    <span className="font-normal text-[#8C95A0]">
+                                                      {rowPct}%
+                                                    </span>
+                                                  </span>
+                                                </div>
+                                              );
+                                            })}
+                                          </div>
+                                        </div>
+                                      )}
                                     </div>
 
-                                    {/* Подпись времени под желобом */}
+                                    {/* Подпись интервала под столбцом */}
                                     <span
-                                      className={`h-5 flex items-center text-xs transition-colors ${
+                                      className={`h-7 shrink-0 pt-1.5 flex items-center text-[11px] sm:text-xs tabular-nums transition-colors whitespace-nowrap leading-none ${
                                         isSel
-                                          ? 'font-black text-[#1D2023]'
+                                          ? 'font-bold text-[#1D2023]'
                                           : 'font-medium text-[#626C77]'
                                       }`}
                                     >
@@ -3557,18 +4339,18 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                       <div
                         className={`lg:col-span-4 relative ${
                           hoveredDonutSegment ? 'z-30' : 'z-10'
-                        } bg-white rounded-3xl border border-[#EBECEF] shadow-mts-card p-5 flex flex-col justify-between gap-2`}
+                        } bg-white rounded-3xl border border-[#EBECEF] shadow-mts-card p-5 flex flex-col gap-5`}
                       >
                         <div>
-                          <h3 className="text-base font-bold text-[#1D2023]">
+                          <h3 className="text-base font-bold text-[#1D2023] font-mts-extended">
                             Итоги по категориям
                           </h3>
                         </div>
 
-                        {/* Кольцевая диаграмма МТС (+10% в размере по умолчанию): без бага стыка текстур на 12 часах и со статичным указателем */}
-                        <div className="my-2 flex items-center justify-center">
-                          <div className="relative w-[256px] h-[220px] flex items-center justify-center">
-                            <svg width={180} height={180} className="-rotate-90 overflow-visible">
+                        <div className="flex-1 flex flex-col items-center justify-center gap-6">
+                          {/* Кольцевая диаграмма МТС 176×176 */}
+                          <div className="relative w-[176px] h-[176px] flex items-center justify-center shrink-0">
+                            <svg width={176} height={176} className="-rotate-90 overflow-visible">
                               <defs>
                                 <filter id="mts-donut-ring-3d" x="-25%" y="-25%" width="150%" height="150%">
                                   <feDropShadow dx="0" dy="3.5" stdDeviation="4" floodColor="#1D2023" floodOpacity="0.11" />
@@ -3576,32 +4358,29 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                 </filter>
                               </defs>
 
-                              {/* Фоновая подложка кольца (+10%) */}
                               <circle
-                                cx={90}
-                                cy={90}
+                                cx={88}
+                                cy={88}
                                 r={donutR}
                                 fill="none"
                                 stroke="#F2F3F7"
-                                strokeWidth={20}
+                                strokeWidth={18}
                                 filter="url(#mts-donut-ring-3d)"
                               />
 
-                              {/* Сегменты: каждый начинается со своей точки 0° через rotate(), поэтому ни один сегмент не пересекает шов замыкания <circle> на 12 часах */}
                               <g filter="url(#mts-donut-ring-3d)">
                                 {segs.map((s) => {
-                                  const isSelected = !equalizerStacked && activeMetric === s.metricId;
+                                  const isSelected = isSingleIsolated(s.id);
                                   const isHovered = hoveredDonutSegment?.key === s.id;
 
-                                  // Внутренний радиус строго зафиксирован (60.5px, +10% к прежним 55px) — диск раскрывается ТОЛЬКО наружу
-                                  const innerRadiusFixed = donutR - 10; // 60.5px
+                                  const innerRadiusFixed = donutR - 9;
                                   const segStrokeWidth = isSelected
                                     ? isHovered
-                                      ? 33
-                                      : 31
+                                      ? 28
+                                      : 26
                                     : isHovered
-                                    ? 26.5
-                                    : 20;
+                                    ? 23
+                                    : 18;
                                   const segRadius = innerRadiusFixed + segStrokeWidth / 2;
 
                                   const dashLen = isChartAnimatedIn ? s.exactPct * 10 : 0;
@@ -3610,8 +4389,8 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                   return (
                                     <circle
                                       key={`eq-donut-${s.id}`}
-                                      cx={90}
-                                      cy={90}
+                                      cx={88}
+                                      cy={88}
                                       r={segRadius}
                                       pathLength={1000}
                                       fill="none"
@@ -3622,7 +4401,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                       strokeDashoffset={0}
                                       style={{
                                         transform: `rotate(${startDeg}deg)`,
-                                        transformOrigin: '90px 90px',
+                                        transformOrigin: '88px 88px',
                                         transition:
                                           'r 180ms cubic-bezier(0.22, 1, 0.36, 1), stroke-width 180ms cubic-bezier(0.22, 1, 0.36, 1), stroke-dasharray 460ms cubic-bezier(0.22, 1, 0.36, 1), transform 460ms cubic-bezier(0.22, 1, 0.36, 1)',
                                       }}
@@ -3639,14 +4418,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                         }
                                       }}
                                       onMouseLeave={() => setHoveredDonutSegment(null)}
-                                      onClick={() => {
-                                        if (!equalizerStacked && activeMetric === s.metricId) {
-                                          setEqualizerStacked(true);
-                                        } else {
-                                          setActiveMetric(s.metricId);
-                                          setEqualizerStacked(false);
-                                        }
-                                      }}
+                                      onClick={() => toggleIsolateLayer(s.id, s.metricId)}
                                     />
                                   );
                                 })}
@@ -3654,18 +4426,17 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                             </svg>
 
                             <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
-                              <span className="text-[26px] font-black text-[#1D2023] tabular-nums font-mts-extended leading-none">
+                              <span className="text-[24px] font-black text-[#1D2023] tabular-nums font-mts-extended leading-none">
                                 {conversionPct}%
                               </span>
                               <span className="text-[10px] font-bold uppercase tracking-wider text-[#8C95A0] mt-1">
                                 конверсия
                               </span>
-                              <span className="text-[11px] font-medium text-[#626C77] tabular-nums">
+                              <span className="text-[11px] font-medium text-[#626C77] tabular-nums mt-0.5">
                                 {periodSaved} из {periodTotalCalls}
                               </span>
                             </div>
 
-                            {/* Статичная выносная линия и всплывающая карточка МТС строго по центру наведённого отрезка (не бегает за мышкой) */}
                             {hoveredDonutSegment &&
                               (() => {
                                 const activeSeg =
@@ -3685,14 +4456,12 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
 
                                 const cosA = Math.cos(staticAngleRad);
                                 const sinA = Math.sin(staticAngleRad);
-                                const cx = 128;
-                                const cy = 110;
+                                const cx = 88;
+                                const cy = 88;
                                 const isHoveredSelected =
-                                  !equalizerStacked &&
-                                  activeSeg !== null &&
-                                  activeSeg.metricId === activeMetric;
-                                const edgeRadius = isHoveredSelected ? 92 : 87;
-                                const tipRadius = isHoveredSelected ? 109 : 104;
+                                  activeSeg !== null && isSingleIsolated(activeSeg.id);
+                                const edgeRadius = isHoveredSelected ? 84 : 78;
+                                const tipRadius = isHoveredSelected ? 100 : 94;
                                 const edgeX = cx + edgeRadius * cosA;
                                 const edgeY = cy + edgeRadius * sinA;
                                 const tipX = cx + tipRadius * cosA;
@@ -3706,8 +4475,8 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                 return (
                                   <>
                                     <svg
-                                      width={256}
-                                      height={220}
+                                      width={176}
+                                      height={176}
                                       className="pointer-events-none absolute inset-0 z-30 overflow-visible"
                                     >
                                       <line
@@ -3751,13 +4520,11 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                 );
                               })()}
                           </div>
-                        </div>
 
-                        {/* Интерактивная легенда: 5 чистых строк с объединённым показателем Недозвон */}
-                        <div className="space-y-1.5 pt-2 border-t border-[#F1F3F6]">
+                          {/* Список итогов по категориям */}
+                          <div className="w-full space-y-1.5 pt-3 border-t border-[#F1F3F6]">
                           {segs.map((s) => {
-                            const isRowActive =
-                              !equalizerStacked && s.metricId === activeMetric;
+                            const isRowActive = isSingleIsolated(s.id);
                             const barWidthPct =
                               isChartAnimatedIn && s.count > 0 ? Math.max(8, s.pct) : 0;
                             return (
@@ -3774,14 +4541,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                   })
                                 }
                                 onMouseLeave={() => setHoveredDonutSegment(null)}
-                                onClick={() => {
-                                  if (isRowActive) {
-                                    setEqualizerStacked(true);
-                                  } else {
-                                    setActiveMetric(s.metricId);
-                                    setEqualizerStacked(false);
-                                  }
-                                }}
+                                onClick={() => toggleIsolateLayer(s.id, s.metricId)}
                                 className={`w-full px-2.5 py-1.5 rounded-xl flex items-center justify-between text-xs transition-colors cursor-pointer ${
                                   isRowActive
                                     ? 'bg-[#F2F3F7] font-bold'
@@ -3808,12 +4568,13 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                                   </div>
                                   <span className="font-bold text-[#1D2023] tabular-nums min-w-[58px] text-right">
                                     {s.count}{' '}
-                                    <span className="text-[#8C95A0] font-normal">({s.pct}%)</span>
+                                    <span className="text-[#8C95A0] font-normal">{s.pct}%</span>
                                   </span>
                                 </div>
                               </button>
                             );
                           })}
+                        </div>
                         </div>
                       </div>
                     </div>
@@ -3848,7 +4609,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
 
               {/* Тело окна «Фильтры»: выбор Подгруппы / Сотрудника (в режиме Группа) и выбор периода с календарем */}
               <div className="p-6 space-y-5">
-                {dataScope === 'department' && (
+                {effectiveDataScope === 'department' && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1.5">
                       <span className="block text-xs font-semibold text-[#626C77]">Подгруппа</span>
@@ -3858,7 +4619,7 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                         minWidthClass="w-full"
                         options={[
                           { value: 'all', label: 'Все подгруппы' },
-                          ...availableGroups.map((g) => ({ value: g, label: g })),
+                          ...groupHierarchyOptions,
                         ]}
                         onChange={(nextVal) => {
                           setSelectedGroupFilter(nextVal);
@@ -3874,7 +4635,12 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                         for (const s of BUILTIN_SAMPLE_EMPLOYEES) {
                           if (
                             selectedGroupFilter === 'all' ||
-                            s.groupLeaderName.toLowerCase() === selectedGroupFilter.toLowerCase()
+                            matchesGroupHierarchyFilter(
+                              s.operatorId,
+                              s.groupLeaderName,
+                              selectedGroupFilter,
+                              orgAccounts
+                            )
                           ) {
                             employeeOptionsMap.set(s.operatorId, s.operatorName);
                           }
@@ -3882,8 +4648,12 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
                         for (const pkg of departmentPackages) {
                           if (
                             selectedGroupFilter === 'all' ||
-                            (pkg.groupLeaderName || '').toLowerCase() ===
-                              selectedGroupFilter.toLowerCase()
+                            matchesGroupHierarchyFilter(
+                              pkg.operatorId,
+                              pkg.groupLeaderName,
+                              selectedGroupFilter,
+                              orgAccounts
+                            )
                           ) {
                             employeeOptionsMap.set(pkg.operatorId, pkg.operatorName);
                           }
@@ -4070,355 +4840,160 @@ export const BookWorkspaceModal: React.FC<BookWorkspaceModalProps> = ({
           </div>
         )}
 
-        {/* МОДАЛЬНОЕ ОКНО 3: «Опции и настройки» */}
+        {/* МОДАЛЬНОЕ ОКНО 3: «Настройки столбцов» */}
         {isOptionsModalOpen && (
           <div className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4 animate-in fade-in duration-150 font-mts-compact">
-            <div className="relative w-full max-w-[540px] bg-white rounded-[28px] border border-[#EBECEF] shadow-2xl flex flex-col overflow-hidden max-h-[90vh]">
-              {/* Шапка окна «Опции и настройки» */}
-              <div className="px-6 pt-5 pb-4 border-b border-[#F2F3F7] flex flex-col gap-3.5 shrink-0">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h2 className="text-xl font-black text-[#1D2023] font-mts-extended">
-                      Опции и настройки
-                    </h2>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setIsOptionsModalOpen(false)}
-                    aria-label="Закрыть опции и настройки"
-                    className="w-9 h-9 rounded-full bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    <X className="w-4 h-4 stroke-[1.75]" />
-                  </button>
+            <div className="relative w-full max-w-[460px] bg-white rounded-[28px] border border-[#EBECEF] shadow-2xl flex flex-col overflow-hidden max-h-[90vh]">
+              {/* Шапка окна настроек столбцов */}
+              <div className="px-6 pt-5 pb-4 border-b border-[#F2F3F7] flex items-center justify-between shrink-0">
+                <div>
+                  <h2 className="text-xl font-black text-[#1D2023] font-mts-extended">
+                    Настройки столбцов
+                  </h2>
+                  <p className="text-xs text-[#626C77] mt-0.5">
+                    Отображение и ширина колонок таблицы
+                  </p>
                 </div>
-
-                {/* Кнопки переключения вверху: Параметры / Колонки */}
-                <div className="flex justify-between items-center">
-                  <span className="text-[11px] font-bold uppercase tracking-wider text-[#8C95A0]">
-                    {optionsTab === 'params'
-                      ? 'Синхронизация с общей папкой'
-                      : 'Отображение столбцов таблицы'}
-                  </span>
-                  <div className="bg-[#F2F3F7] p-1 rounded-xl inline-flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setOptionsTab('params')}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                        optionsTab === 'params'
-                          ? 'bg-white text-[#1D2023] shadow-2xs'
-                          : 'text-[#626C77] hover:text-[#1D2023]'
-                      }`}
-                    >
-                      Параметры
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setOptionsTab('columns')}
-                      className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                        optionsTab === 'columns'
-                          ? 'bg-white text-[#1D2023] shadow-2xs'
-                          : 'text-[#626C77] hover:text-[#1D2023]'
-                      }`}
-                    >
-                      Колонки
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* Тело модального окна — строго выровнено по одной линейке, единому шрифту и толщине */}
-              <div className="p-6 overflow-y-auto space-y-3.5 bg-white font-mts-compact">
-                {optionsTab === 'params' ? (
-                  <>
-                    {/* 1. Включение бесконтактной передачи */}
-                    <div className="p-4 rounded-2xl bg-[#F8F9FB] border border-[#EBECEF] flex items-center justify-between gap-4">
-                      <div className="flex items-center gap-1.5 relative group">
-                        <span className="text-[13px] font-bold text-[#1D2023] leading-snug">
-                          Бесконтактная передача статистики
-                        </span>
-                        <span
-                          tabIndex={0}
-                          className="text-[#8C95A0] hover:text-[#1D2023] cursor-help inline-flex items-center focus:outline-none transition-colors"
-                          aria-label="Подсказка"
-                        >
-                          <HelpCircle className="w-4 h-4 stroke-[1.75]" />
-                        </span>
-                        <div className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-2 z-30 w-72 p-3 rounded-2xl bg-[#1D2023] text-white text-[11px] font-normal leading-relaxed shadow-xl">
-                          Автоматически обновляет ваш зашифрованный файл в общей папке при каждом сохранении, отказе или недозвоне
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = { ...urmConfig, enabled: !urmConfig.enabled };
-                          setUrmConfig(next);
-                          saveUrmSyncConfig(next);
-                        }}
-                        className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
-                          urmConfig.enabled ? 'bg-[#1D2023]' : 'bg-[#D5D8DD]'
-                        }`}
-                      >
-                        <div
-                          className={`w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
-                            urmConfig.enabled ? 'translate-x-5' : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
-                    </div>
-
-                    {/* 2. Сетевой путь к общей папке статистики (в такой же карточке по линейке) */}
-                    <div className="p-4 rounded-2xl bg-[#F8F9FB] border border-[#EBECEF] space-y-3">
-                      <div className="flex items-center gap-1.5 relative group">
-                        <label className="block text-[13px] font-bold text-[#1D2023] leading-snug">
-                          Путь к общей папке статистики
-                        </label>
-                        <span
-                          tabIndex={0}
-                          className="text-[#8C95A0] hover:text-[#1D2023] cursor-help inline-flex items-center focus:outline-none transition-colors"
-                          aria-label="Подсказка"
-                        >
-                          <HelpCircle className="w-4 h-4 stroke-[1.75]" />
-                        </span>
-                        <div className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 top-full mt-2 z-30 w-80 p-3 rounded-2xl bg-[#1D2023] text-white text-[11px] font-normal leading-relaxed shadow-xl">
-                          Впишите сюда сетевой путь к общей папке (например, вашей или ВС / РГ). Нажмите «Подключить» ниже — путь автоматически скопируется в буфер обмена, вставьте его (Ctrl+V) в открывшемся окне Windows и выберите папку 1 раз.
-                        </div>
-                      </div>
-
-                      <div className="relative">
-                        <input
-                          type="text"
-                          value={urmConfig.networkFolderPath}
-                          onChange={(e) => {
-                            const next: UrmSyncConfig = {
-                              ...urmConfig,
-                              networkFolderPath: e.target.value,
-                            };
-                            setUrmConfig(next);
-                            saveUrmSyncConfig(next);
-                          }}
-                          placeholder="\\msk.mts.ru\MSK\User\Folders\Homes\...\MSK_Stats"
-                          className="w-full h-10 pl-3.5 pr-10 rounded-xl bg-white border border-[#D5D8DD] focus:border-[#0077FF] focus:ring-1 focus:ring-[#0077FF]/30 text-xs font-semibold text-[#1D2023] placeholder:text-[#8C95A0] focus:outline-none transition-all font-mts-compact"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (urmConfig.networkFolderPath) {
-                              navigator.clipboard?.writeText(urmConfig.networkFolderPath.trim());
-                              setCopiedPathToast(true);
-                              setTimeout(() => setCopiedPathToast(false), 1800);
-                            }
-                          }}
-                          title={copiedPathToast ? 'Скопировано' : 'Скопировать путь'}
-                          aria-label={copiedPathToast ? 'Скопировано' : 'Скопировать путь'}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg bg-[#F4F5F7] hover:bg-[#E4E7EC] text-[#626C77] hover:text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer"
-                        >
-                          {copiedPathToast ? (
-                            <Check className="w-3.5 h-3.5 text-[#00B956]" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </div>
-
-                      {/* Кнопки Подключить и Проверить строго одного размера и толщины */}
-                      <div className="flex flex-wrap items-center gap-2.5">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setSyncErrorMessage('');
-                            setSyncStatusMessage('');
-                            const res = await pickAndConnectUrmFolder(urmConfig.networkFolderPath);
-                            if (res.ok) {
-                              setConnectedFolderName(res.folderName || 'MSK_Stats');
-                              const nextCfg: UrmSyncConfig = { ...urmConfig, enabled: true };
-                              setUrmConfig(nextCfg);
-                              saveUrmSyncConfig(nextCfg);
-                              setSyncStatusMessage(
-                                `Папка «${res.folderName}» подключена! Теперь статистика передается автоматически.`
-                              );
-                            } else if (res.error) {
-                              setSyncErrorMessage(res.error);
-                            }
-                          }}
-                          className="h-9 px-4 rounded-xl bg-[#1D2023] hover:bg-[#2F343A] text-white text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
-                        >
-                          <span>Подключить</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            setIsSyncingNow(true);
-                            setSyncErrorMessage('');
-                            setSyncStatusMessage('');
-                            const nextCfg: UrmSyncConfig = { ...urmConfig, enabled: true };
-                            setUrmConfig(nextCfg);
-                            saveUrmSyncConfig(nextCfg);
-                            const fallbackStats: ShiftStats = stats || {
-                              savedCount: records.filter(
-                                (r) =>
-                                  r.type === 'MNP' ||
-                                  r.type === 'По времени' ||
-                                  r.type === 'АВТО'
-                              ).length,
-                              totalCallsCount: records.length,
-                              conversionRate: 0,
-                              unreachableCount: records.filter(
-                                (r) =>
-                                  r.type === 'Недозвон (По времени)' ||
-                                  r.type === 'Недозвон (Авто)'
-                              ).length,
-                              refusedCount: records.filter((r) => r.type === 'Отказ').length,
-                              shiftStartTime: Date.now(),
-                            };
-                            const res = await pushEmployeeStatsToUrmFolder(
-                              records,
-                              fallbackStats,
-                              nextCfg
-                            );
-                            setIsSyncingNow(false);
-                            if (res.ok) {
-                              setSyncStatusMessage(
-                                `Файл статистики успешно записан в папку в ${new Date().toLocaleTimeString('ru-RU')}`
-                              );
-                              if (nextCfg.isSupervisorReader) {
-                                refreshDepartmentFolderStats(nextCfg);
-                              }
-                            } else {
-                              setSyncErrorMessage(res.error || 'Ошибка отправки в папку');
-                            }
-                          }}
-                          className="h-9 px-4 rounded-xl bg-white hover:bg-[#EBECEF] border border-[#E4E7EC] text-[#1D2023] text-xs font-bold flex items-center justify-center transition-colors cursor-pointer"
-                        >
-                          <span>{isSyncingNow ? 'Проверка...' : 'Проверить'}</span>
-                        </button>
-                      </div>
-
-                      {syncStatusMessage && (
-                        <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-semibold text-emerald-700">
-                          {syncStatusMessage}
-                        </div>
-                      )}
-                      {syncErrorMessage && (
-                        <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-xs font-semibold text-[#E30613]">
-                          {syncErrorMessage}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* 3. Режим администратора + настройка порогов конверсии (Штат / Стажёры) и месячных планов */}
-                    <div className="p-4 rounded-2xl bg-[#F8F9FB] border border-[#EBECEF] space-y-3.5">
-                      <div className="flex items-center justify-between gap-4">
-                        <div className="flex items-center gap-1.5 relative group">
-                          <span className="text-[13px] font-bold text-[#1D2023] leading-snug">
-                            Режим администратора
-                          </span>
-                          <span
-                            tabIndex={0}
-                            className="text-[#8C95A0] hover:text-[#1D2023] cursor-help inline-flex items-center focus:outline-none transition-colors"
-                            aria-label="Подсказка"
-                          >
-                            <HelpCircle className="w-4 h-4 stroke-[1.75]" />
-                          </span>
-                          <div className="pointer-events-none opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity duration-150 absolute left-0 bottom-full mb-2 z-30 w-72 p-3 rounded-2xl bg-[#1D2023] text-white text-[11px] font-normal leading-relaxed shadow-xl">
-                            Для ВС и РГ: включает в шапке кнопку «Группа», сводные таблицы День и Месяц и настройку порогов конверсии
-                          </div>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const nextVal = !urmConfig.isSupervisorReader;
-                            const next: UrmSyncConfig = {
-                              ...urmConfig,
-                              isSupervisorReader: nextVal,
-                            };
-                            setUrmConfig(next);
-                            saveUrmSyncConfig(next);
-                            if (nextVal) {
-                              setDataScope('department');
-                              refreshDepartmentFolderStats(next);
-                            } else {
-                              setDataScope('own');
-                            }
-                          }}
-                          className={`w-11 h-6 rounded-full transition-colors p-0.5 cursor-pointer shrink-0 ${
-                            urmConfig.isSupervisorReader ? 'bg-[#1D2023]' : 'bg-[#D5D8DD]'
-                          }`}
-                        >
-                          <div
-                            className={`w-5 h-5 rounded-full bg-white shadow-xs transition-transform ${
-                              urmConfig.isSupervisorReader ? 'translate-x-5' : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  /* Вкладка «Колонки» */
-                  <div className="space-y-2.5">
-                    {TABLE_COLUMNS.map((col) => {
-                      const isChecked = visibleColumns[col.id];
-                      return (
-                        <label
-                          key={col.id}
-                          className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] hover:bg-[#F2F3F7] cursor-pointer transition-colors"
-                        >
-                          <span className="text-xs font-bold text-[#1D2023]">{col.label}</span>
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() =>
-                              setVisibleColumns((prev) => ({
-                                ...prev,
-                                [col.id]: !prev[col.id],
-                              }))
-                            }
-                            className="w-4 h-4 accent-[#1D2023] rounded cursor-pointer"
-                          />
-                        </label>
-                      );
-                    })}
-                    <div className="pt-2">
-                      <button
-                        type="button"
-                        onClick={() => setColWidths({ ...DEFAULT_COLUMN_WIDTHS })}
-                        className="w-full h-9 rounded-xl bg-[#F2F3F7] hover:bg-[#E5E7EB] text-xs font-bold text-[#1D2023] transition-colors cursor-pointer"
-                      >
-                        Сбросить ширину всех столбцов по умолчанию
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Нижние кнопки: ОТМЕНА и СОХРАНИТЬ */}
-              <div className="px-6 py-4 border-t border-[#F2F3F7] flex items-center gap-3.5 shrink-0">
                 <button
                   type="button"
                   onClick={() => setIsOptionsModalOpen(false)}
-                  className="flex-1 h-12 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold uppercase tracking-wide transition-colors cursor-pointer"
+                  aria-label="Закрыть настройки столбцов"
+                  className="w-9 h-9 rounded-full bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer"
                 >
-                  ЗАКРЫТЬ
+                  <X className="w-4 h-4 stroke-[1.75]" />
                 </button>
+              </div>
+
+              {/* Тело модального окна: только управление видимыми столбцами и сброс ширины */}
+              <div className="p-6 overflow-y-auto space-y-2.5 bg-white font-mts-compact">
+                {TABLE_COLUMNS.map((col) => {
+                  const isChecked = visibleColumns[col.id];
+                  return (
+                    <label
+                      key={col.id}
+                      className="flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#F8F9FB] hover:bg-[#F2F3F7] cursor-pointer transition-colors"
+                    >
+                      <span className="text-xs font-bold text-[#1D2023]">{col.label}</span>
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() =>
+                          setVisibleColumns((prev) => ({
+                            ...prev,
+                            [col.id]: !prev[col.id],
+                          }))
+                        }
+                        className="w-4 h-4 accent-[#1D2023] rounded cursor-pointer"
+                      />
+                    </label>
+                  );
+                })}
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setColWidths({ ...DEFAULT_COLUMN_WIDTHS })}
+                    className="w-full h-9 rounded-xl bg-[#F2F3F7] hover:bg-[#E5E7EB] text-xs font-bold text-[#1D2023] transition-colors cursor-pointer"
+                  >
+                    Сбросить ширину всех столбцов по умолчанию
+                  </button>
+                </div>
+              </div>
+
+              {/* Нижняя кнопка закрытия */}
+              <div className="px-6 py-4 border-t border-[#F2F3F7] flex items-center shrink-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    saveUrmSyncConfig(urmConfig);
-                    if (urmConfig.isSupervisorReader) {
-                      setDataScope('department');
-                      refreshDepartmentFolderStats(urmConfig);
-                    }
-                    setIsOptionsModalOpen(false);
-                  }}
-                  className="flex-1 h-12 rounded-full bg-[#FF0023] hover:bg-[#E30613] text-white text-xs font-bold uppercase tracking-wide transition-colors shadow-sm cursor-pointer"
+                  onClick={() => setIsOptionsModalOpen(false)}
+                  className="w-full h-11 rounded-full bg-[#1D2023] hover:bg-[#2F343A] text-white text-xs font-bold uppercase tracking-wide transition-colors cursor-pointer"
                 >
-                  СОХРАНИТЬ
+                  Готово
                 </button>
               </div>
             </div>
           </div>
         )}
+
+        {/* МОДАЛЬНОЕ ОКНО 4: Подтверждение удаления записи руководителем (РГ / ВС) */}
+        {pendingDeleteRow && effectiveIsSupervisor && (() => {
+          const recIso = recordDateToMoscowIso(pendingDeleteRow) || moscowTodayIso;
+          const recDateDisplay = pendingDeleteRow.date || formatIsoToRuDate(recIso);
+          const moscowTodayDisplay = formatIsoToRuDate(moscowTodayIso);
+          const recMonthKey = recIso.slice(0, 7);
+          const moscowMonthKey = moscowTodayIso.slice(0, 7);
+          const isClosedPastMonth = recMonthKey < moscowMonthKey;
+          const closedMonthRu = `${recIso.slice(5, 7)}.${recIso.slice(0, 4)}`;
+
+          return (
+            <div className="fixed inset-0 z-[70] bg-black/45 backdrop-blur-[2px] flex items-center justify-center p-4 animate-in fade-in duration-150 font-mts-compact">
+              <div
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="delete-record-confirm-title"
+                className="w-full max-w-[440px] bg-white rounded-[28px] border border-[#EBECEF] shadow-2xl p-6 flex flex-col gap-4"
+              >
+                <div className="flex flex-col items-center text-center">
+                  <div className="w-12 h-12 rounded-full bg-[#FFF6E5] text-[#F59E0B] flex items-center justify-center mb-3.5">
+                    <AlertTriangle className="w-6 h-6 stroke-[2]" />
+                  </div>
+                  <h2
+                    id="delete-record-confirm-title"
+                    className="text-lg font-black text-[#1D2023] font-mts-extended leading-snug"
+                  >
+                    Удаление записи повлияет на рейтинг показателей
+                  </h2>
+                  <p className="text-[13px] text-[#626C77] mt-2 leading-relaxed">
+                    Удаление строки приведёт к автоматической корректировке всех показателей и конверсии.
+                  </p>
+                </div>
+
+                <div className="bg-[#F8F9FB] border border-[#EBECEF] rounded-2xl p-3.5 space-y-2 text-xs">
+                  <div className="flex items-start justify-between gap-3">
+                    <span className="text-[#626C77] font-medium shrink-0">
+                      Дата удаляемой записи:
+                    </span>
+                    <span className="font-bold text-[#1D2023] tabular-nums text-right">
+                      {recDateDisplay}
+                    </span>
+                  </div>
+                  <div className="pt-2 border-t border-[#EBECEF] flex flex-col gap-1">
+                    <div className="flex items-start justify-between gap-3">
+                      <span className="text-[#626C77] font-medium shrink-0">
+                        Конечная дата пересчёта:
+                      </span>
+                      <span className="font-bold text-[#1D2023] tabular-nums text-right">
+                        {moscowTodayDisplay}
+                      </span>
+                    </div>
+                    {isClosedPastMonth && (
+                      <div className="text-[11px] text-[#626C77] leading-snug">
+                        (пересчёт только за закрытый месяц {closedMonthRu}, показатели нового месяца не затрагиваются)
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3 pt-1">
+                  <button
+                    type="button"
+                    disabled={isDeletingRow}
+                    onClick={() => setPendingDeleteRow(null)}
+                    className="flex-1 h-11 rounded-full bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[#1D2023] text-xs font-bold transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    Отмена
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isDeletingRow}
+                    onClick={handleConfirmDeletePendingRow}
+                    className="flex-1 h-11 rounded-full bg-[#E30613] hover:bg-[#C80510] text-white text-xs font-bold transition-colors shadow-sm cursor-pointer disabled:opacity-60"
+                  >
+                    {isDeletingRow ? 'Удаление...' : 'Удалить запись'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

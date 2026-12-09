@@ -1,11 +1,25 @@
 import React, { useState, useEffect } from 'react';
-import { Bell, X, ArrowRight, Copy, Check, ArrowUpRight, ArrowDownLeft } from 'lucide-react';
+import { X, ArrowRight, Copy, Check } from 'lucide-react';
 import { PushNotificationPosition } from '../types';
 import { writeMtsTokenToClipboard } from '../utils/cardSharing';
+import { ENABLE_TM_MODULE } from '../config/featureFlags';
+
+export type ToastKind =
+  | 'call_reminder'
+  | 'lead_shared'
+  | 'lead_returned'
+  | 'competitors_sync'
+  | 'tm_scripts_sync'
+  | 'kpi_sync'
+  | 'info'
+  | 'share_result_ready'
+  | 'share_receipt_credited'
+  | 'share_imported'
+  | 'share_package_prompt';
 
 export interface ToastItem {
   id: string;
-  kind?: 'call_reminder' | 'share_result_ready' | 'share_receipt_credited' | 'share_imported' | 'share_package_prompt';
+  kind?: ToastKind;
   title: string;
   phone: string;
   subtitle?: string;
@@ -54,7 +68,11 @@ export function loadNotificationHistory(): NotificationHistoryEntry[] {
     const raw = localStorage.getItem(STORAGE_NOTIFICATION_HISTORY_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
+      if (Array.isArray(parsed)) {
+        return ENABLE_TM_MODULE
+          ? parsed
+          : parsed.filter((item) => item?.kind !== 'tm_scripts_sync');
+      }
     }
   } catch {
     // ignore
@@ -73,19 +91,140 @@ function saveNotificationHistory(list: NotificationHistoryEntry[]) {
   }
 }
 
+export type NotificationCategory = 'call' | 'sync' | 'contact';
+
+export function getNotificationCategoryMeta(params: {
+  kind?: ToastItem['kind'];
+  badgeText?: string;
+  phone?: string;
+}): {
+  category: NotificationCategory;
+  badgeClass: string;
+  defaultBadge: string;
+} {
+  const badgeUpper = (params.badgeText || '').trim().toUpperCase();
+  const phoneLower = (params.phone || '').trim().toLowerCase();
+  const kind = params.kind || 'call_reminder';
+
+  const isErrorLike =
+    badgeUpper.includes('ОШИБК') ||
+    badgeUpper.includes('ОТКАЗ') ||
+    badgeUpper.includes('ВОЗВРАТ');
+
+  const isSyncBadge =
+    badgeUpper.includes('СИНХРОН') ||
+    badgeUpper.includes('КПЭ') ||
+    badgeUpper.includes('СКРИПТ') ||
+    badgeUpper.includes('КОНКУРЕНТ') ||
+    badgeUpper.includes('НОРМА') ||
+    badgeUpper.includes('DEV') ||
+    badgeUpper === 'ВС' ||
+    badgeUpper === 'РГ' ||
+    badgeUpper === 'ЭКСПЕРТ' ||
+    badgeUpper === 'РУКОВОДИТЕЛЬ ГРУППЫ' ||
+    badgeUpper === 'ВЕДУЩИЙ СПЕЦИАЛИСТ' ||
+    badgeUpper === 'ОПЕРАТОР';
+
+  const isContactBadge =
+    badgeUpper.includes('СОХРАНЕН') ||
+    badgeUpper.includes('ПРИНЯТ') ||
+    badgeUpper.includes('ОТПРАВЛЕН') ||
+    badgeUpper.includes('СКОПИРОВАН') ||
+    badgeUpper.includes('РЕЗУЛЬТАТ') ||
+    badgeUpper.includes('ВХОДЯЩ');
+
+  // Строгая классификация: сетевые/синхронизационные события никогда не попадают в «Звонки»
+  if (
+    kind === 'competitors_sync' ||
+    kind === 'tm_scripts_sync' ||
+    kind === 'kpi_sync' ||
+    kind === 'info' ||
+    kind === 'share_imported' ||
+    isSyncBadge ||
+    phoneLower.includes('конкурент') ||
+    phoneLower.includes('кпэ') ||
+    phoneLower.includes('скрипт') ||
+    phoneLower.includes('база ')
+  ) {
+    return {
+      category: 'sync',
+      badgeClass: isErrorLike ? 'bg-[#FCE8EA] text-[#E30613]' : 'bg-[#EEF5FF] text-[#0077FF]',
+      defaultBadge: 'Синхронизация',
+    };
+  }
+
+  if (
+    kind === 'lead_shared' ||
+    kind === 'lead_returned' ||
+    kind === 'share_receipt_credited' ||
+    kind === 'share_result_ready' ||
+    kind === 'share_package_prompt' ||
+    isContactBadge
+  ) {
+    return {
+      category: 'contact',
+      badgeClass: isErrorLike ? 'bg-[#FCE8EA] text-[#E30613]' : 'bg-[#E6F6EC] text-[#118D57]',
+      defaultBadge: 'Принято',
+    };
+  }
+
+  if (
+    badgeUpper === 'ЗВОНОК' ||
+    badgeUpper.startsWith('ПОПЫТКА') ||
+    kind === 'call_reminder'
+  ) {
+    return {
+      category: 'call',
+      badgeClass: 'bg-[#FCE8EA] text-[#E30613]',
+      defaultBadge: 'Звонок',
+    };
+  }
+
+  return {
+    category: 'sync',
+    badgeClass: isErrorLike ? 'bg-[#FCE8EA] text-[#E30613]' : 'bg-[#EEF5FF] text-[#0077FF]',
+    defaultBadge: 'Событие',
+  };
+}
+
 export function appendToNotificationHistory(item: ToastItem) {
   const prev = loadNotificationHistory();
+  const nowTs = item.timestamp || Date.now();
+  const nextKind = item.kind || 'call_reminder';
   const entry: NotificationHistoryEntry = {
-    id: item.id || `notif_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    kind: item.kind || 'call_reminder',
+    id: item.id || `notif_${nowTs}_${Math.random().toString(36).slice(2, 6)}`,
+    kind: nextKind,
     title: item.title || '',
     phone: item.phone || '',
     subtitle: item.subtitle,
     badgeText: item.badgeText,
-    timestamp: item.timestamp || Date.now(),
+    timestamp: nowTs,
     read: false,
   };
-  saveNotificationHistory([entry, ...prev.filter((x) => x.id !== entry.id)]);
+
+  // Дедупликация повторяющихся событий того же типа/категории/источника в пределах 2 минут
+  const DEDUPE_WINDOW_MS = 2 * 60 * 1000;
+  const normBadge = (entry.badgeText || '').trim().toLowerCase();
+  const normSource = (entry.phone || '').trim().toLowerCase();
+
+  const dupIdx = prev.findIndex((existing) => {
+    if (existing.id === entry.id) return true;
+    const withinWindow = Math.abs(nowTs - (existing.timestamp || 0)) <= DEDUPE_WINDOW_MS;
+    if (!withinWindow) return false;
+    return (
+      existing.kind === entry.kind &&
+      (existing.badgeText || '').trim().toLowerCase() === normBadge &&
+      (existing.phone || '').trim().toLowerCase() === normSource
+    );
+  });
+
+  if (dupIdx !== -1) {
+    const rest = prev.filter((_, idx) => idx !== dupIdx);
+    saveNotificationHistory([entry, ...rest]);
+    return;
+  }
+
+  saveNotificationHistory([entry, ...prev]);
 }
 
 export function markAllNotificationsAsRead() {
@@ -142,6 +281,9 @@ export const NotificationToastContainer: React.FC<NotificationToastContainerProp
       const customEvent = e as CustomEvent<ToastItem>;
       if (!customEvent.detail) return;
       const detail = customEvent.detail;
+      if (!ENABLE_TM_MODULE && detail.kind === 'tm_scripts_sync') {
+        return;
+      }
       const isCallReminder = !detail.kind || detail.kind === 'call_reminder';
 
       const newId = detail.id || String(Date.now() + Math.random());
@@ -184,7 +326,9 @@ export const NotificationToastContainer: React.FC<NotificationToastContainerProp
         detail.autoDismissMs ??
         (detail.kind === 'share_result_ready' || detail.kind === 'share_package_prompt' || detail.onSecondaryAction
           ? 14000
-          : detail.kind === 'share_receipt_credited' || detail.kind === 'share_imported'
+          : detail.kind === 'competitors_sync' || detail.kind === 'tm_scripts_sync' || detail.kind === 'kpi_sync'
+          ? 8500
+          : detail.kind === 'share_receipt_credited' || detail.kind === 'share_imported' || detail.kind === 'info'
           ? 6500
           : 10000);
 
@@ -205,6 +349,13 @@ export const NotificationToastContainer: React.FC<NotificationToastContainerProp
           detail: { leadId: toast.leadId, phone: toast.phone },
         })
       );
+    });
+  };
+
+  // Контекстный переход на целевой экран (Конкуренты, Статистика и КПЭ)
+  const handleOpenTargetScreen = (toast: ToastWithAnimation, eventName: string) => {
+    dismissToast(toast.id, () => {
+      window.dispatchEvent(new CustomEvent(eventName));
     });
   };
 
@@ -347,157 +498,160 @@ export const NotificationToastContainer: React.FC<NotificationToastContainerProp
       className="fixed z-[9999] flex flex-col gap-2.5 max-w-[390px] w-full pointer-events-none transition-all duration-300"
     >
       {toasts.map((toast) => {
-        const isShareToast = toast.kind && toast.kind !== 'call_reminder';
+        const isCallReminder = !toast.kind || toast.kind === 'call_reminder';
+        const catMeta = getNotificationCategoryMeta({
+          kind: toast.kind,
+          badgeText: toast.badgeText,
+          phone: toast.phone,
+        });
+        const timeStr = new Date(toast.timestamp || Date.now()).toLocaleTimeString('ru-RU', {
+          hour: '2-digit',
+          minute: '2-digit',
+        });
 
-        if (isShareToast) {
-          return (
-            <div
-              key={toast.id}
-              style={getToastStyle(toast)}
-              className="pointer-events-auto bg-white rounded-2xl shadow-2xl border border-[#EBECEF] p-3.5 text-[#1D2023] relative overflow-hidden"
-              role="alert"
-            >
-              {/* 1-я строка: Спокойная серая иконка + Номер/Заголовок + Статус + Крестик */}
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-full bg-[#F4F5F7] text-[#626C77] flex items-center justify-center shrink-0">
-                    {toast.kind === 'share_receipt_credited' ? (
-                      <ArrowUpRight className="w-4 h-4 stroke-[2]" />
-                    ) : (
-                      <ArrowDownLeft className="w-4 h-4 stroke-[2]" />
-                    )}
-                  </div>
-                  <span className="text-[14px] font-bold text-[#1D2023] font-mts-compact tracking-wide truncate">
-                    {toast.phone}
-                  </span>
-                  {toast.badgeText && (
-                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#F4F5F7] text-[#626C77] shrink-0">
-                      {toast.badgeText}
-                    </span>
-                  )}
-                </div>
+        const badgeLabel =
+          toast.badgeText ||
+          (isCallReminder
+            ? `Попытка ${toast.attempt || 1}/${toast.maxAttempts || 3}`
+            : catMeta.defaultBadge);
 
-                <button
-                  type="button"
-                  onClick={() => dismissToast(toast.id)}
-                  className="text-[#8C95A0] hover:text-[#1D2023] w-7 h-7 rounded-full hover:bg-[#F4F5F7] flex items-center justify-center transition-colors cursor-pointer shrink-0"
-                  title="Закрыть уведомление"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
+        const mainTitle = isCallReminder ? toast.phone : toast.title || toast.phone;
+        const sourceLabel = !isCallReminder && toast.title && toast.phone && toast.title !== toast.phone
+          ? toast.phone
+          : '';
+        const subtitleText =
+          toast.subtitle ||
+          (isCallReminder ? toast.region || 'г. Москва и Московская область' : '');
 
-              {/* 2-я строка: Подпись слева + кнопка действия справа строго в одну строку без прыжков */}
-              <div className="mt-2.5 pl-10 flex items-center justify-between gap-2">
-                <span className="text-xs font-medium text-[#626C77] truncate">
-                  {toast.subtitle || toast.title}
-                </span>
+        const isCardAction =
+          toast.kind === 'call_reminder' ||
+          toast.kind === 'lead_shared' ||
+          toast.kind === 'lead_returned';
+        const openScreenEventName =
+          toast.kind === 'competitors_sync'
+            ? 'mts-open-competitors-panel'
+            : ENABLE_TM_MODULE && toast.kind === 'tm_scripts_sync'
+            ? 'mts-open-tm-workspace'
+            : toast.kind === 'kpi_sync'
+            ? 'mts-open-book-workspace'
+            : null;
 
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {toast.onSecondaryAction && toast.secondaryActionLabel && (
-                    <button
-                      type="button"
-                      onClick={() => handleRunSecondaryAction(toast)}
-                      className="h-8 px-3 rounded-xl bg-[#F1F3F5] hover:bg-[#E5E7EB] text-[#1D2023] text-xs font-bold transition-colors flex items-center gap-1 cursor-pointer active:scale-[0.98] shrink-0 whitespace-nowrap"
-                    >
-                      <span>{toast.secondaryActionLabel}</span>
-                    </button>
-                  )}
-
-                  {toast.kind === 'share_result_ready' && toast.receiptToken && (
-                    <button
-                      type="button"
-                      onClick={() => handleCopyResult(toast)}
-                      className="h-8 px-3.5 rounded-xl bg-[#F1F3F5] hover:bg-[#E5E7EB] text-[#1D2023] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer active:scale-[0.98] shrink-0 whitespace-nowrap"
-                    >
-                      {toast.copied ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-[#1D2023] shrink-0" />
-                          <span>Скопировано</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5 text-[#626C77] shrink-0" />
-                          <span>{toast.actionLabel || 'Скопировать результат'}</span>
-                        </>
-                      )}
-                    </button>
-                  )}
-
-                  {toast.kind === 'share_package_prompt' && toast.onAcceptPackage && (
-                    <button
-                      type="button"
-                      onClick={() => handleAcceptPackage(toast)}
-                      className="h-8 px-3.5 rounded-xl bg-[#F1F3F5] hover:bg-[#E5E7EB] text-[#1D2023] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer active:scale-[0.98] shrink-0 whitespace-nowrap"
-                    >
-                      <Check className="w-3.5 h-3.5 text-[#1D2023] shrink-0" />
-                      <span>Принять в очередь</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          );
-        }
+        const hasActionButtons =
+          isCardAction ||
+          Boolean(openScreenEventName) ||
+          Boolean(toast.onSecondaryAction && toast.secondaryActionLabel) ||
+          Boolean(toast.kind === 'share_result_ready' && toast.receiptToken) ||
+          Boolean(toast.kind === 'share_package_prompt' && toast.onAcceptPackage);
 
         return (
           <div
             key={toast.id}
             style={getToastStyle(toast)}
-            className="pointer-events-auto bg-white rounded-2xl shadow-2xl border border-[#EBECEF] p-3.5 text-[#1D2023] relative overflow-hidden"
+            className="pointer-events-auto bg-white rounded-2xl shadow-2xl border border-[#EBECEF] p-3.5 text-[#1D2023] relative overflow-hidden font-mts-compact"
             role="alert"
           >
-            {/* 1-я строка: Иконка колокольчика + Номер телефона + Попытка + Закрыть */}
+            {/* 1-я строка: Плашка категории + источник/время + крестик */}
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-full bg-[#FFF0F2] text-[#FF0023] flex items-center justify-center shrink-0">
-                  <Bell className="w-4 h-4 text-[#FF0023]" />
-                </div>
-                <span className="text-[15px] font-bold text-[#1D2023] font-mts-compact tracking-wide whitespace-nowrap">
-                  {toast.phone}
+              <div className="flex items-center gap-2 min-w-0">
+                <span
+                  className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider shrink-0 ${catMeta.badgeClass}`}
+                >
+                  {badgeLabel}
                 </span>
-                <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-[#FFF0F2] text-[#FF0023] shrink-0">
-                  {toast.badgeText || `Попытка ${toast.attempt || 1}/${toast.maxAttempts || 3}`}
+                <span className="text-[11px] font-medium text-[#8C95A0] tabular-nums truncate">
+                  {sourceLabel ? `${sourceLabel} · ${timeStr}` : timeStr}
                 </span>
               </div>
 
               <button
                 type="button"
                 onClick={() => dismissToast(toast.id)}
-                className="text-[#8C95A0] hover:text-[#1D2023] w-7 h-7 rounded-full hover:bg-[#F4F5F7] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                className="text-[#8C95A0] hover:text-[#1D2023] w-6 h-6 rounded-full hover:bg-[#F4F5F7] flex items-center justify-center transition-colors cursor-pointer shrink-0"
                 title="Закрыть уведомление"
               >
-                <X className="w-4 h-4" />
+                <X className="w-3.5 h-3.5" />
               </button>
             </div>
 
-            {/* 2-я строка: Город слева + кнопки справа (включая Б.3 «Вернуть коллеге» для принятых номеров) */}
-            <div className="mt-2.5 pl-10 flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-[#626C77] truncate">
-                {toast.subtitle || toast.region || 'г. Москва и Московская область'}
-              </span>
+            {/* 2-я строка: Крупный читаемый заголовок и лаконичный подзаголовок */}
+            <div className="mt-2">
+              <div className="text-[14px] font-bold text-[#1D2023] leading-snug break-words">
+                {mainTitle}
+              </div>
+              {subtitleText && (
+                <div className="mt-0.5 text-xs font-medium text-[#626C77] leading-snug line-clamp-2">
+                  {subtitleText}
+                </div>
+              )}
+            </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
+            {/* 3-я строка (опционально): Кнопки действий */}
+            {hasActionButtons && (
+              <div className="mt-2.5 flex items-center justify-end gap-1.5 flex-wrap">
                 {toast.onSecondaryAction && toast.secondaryActionLabel && (
                   <button
                     type="button"
                     onClick={() => handleRunSecondaryAction(toast)}
-                    className="h-8 px-3 rounded-full bg-[#F1F3F5] hover:bg-[#E5E7EB] text-[#1D2023] text-xs font-bold transition-all flex items-center gap-1 cursor-pointer active:scale-[0.98] shrink-0 whitespace-nowrap"
+                    className="h-8 px-3 rounded-xl bg-[#F4F5F7] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-colors cursor-pointer active:scale-[0.98] whitespace-nowrap"
                   >
-                    <span>{toast.secondaryActionLabel}</span>
+                    {toast.secondaryActionLabel}
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  onClick={() => handleGoToCard(toast)}
-                  className="h-8 px-3.5 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-[0.98] shrink-0"
-                >
-                  <span>К карточке</span>
-                  <ArrowRight className="w-3.5 h-3.5 text-[#00B956] animate-arrow-pingpong shrink-0" />
-                </button>
+                {toast.kind === 'share_result_ready' && toast.receiptToken && (
+                  <button
+                    type="button"
+                    onClick={() => handleCopyResult(toast)}
+                    className="h-8 px-3 rounded-xl bg-[#F4F5F7] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer active:scale-[0.98] whitespace-nowrap"
+                  >
+                    {toast.copied ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-[#118D57] shrink-0" />
+                        <span>Скопировано</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5 text-[#626C77] shrink-0" />
+                        <span>{toast.actionLabel || 'Скопировать результат'}</span>
+                      </>
+                    )}
+                  </button>
+                )}
+
+                {toast.kind === 'share_package_prompt' && toast.onAcceptPackage && (
+                  <button
+                    type="button"
+                    onClick={() => handleAcceptPackage(toast)}
+                    className="h-8 px-3 rounded-xl bg-[#F4F5F7] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-colors flex items-center gap-1.5 cursor-pointer active:scale-[0.98] whitespace-nowrap"
+                  >
+                    <Check className="w-3.5 h-3.5 text-[#118D57] shrink-0" />
+                    <span>Принять в очередь</span>
+                  </button>
+                )}
+
+                {isCardAction && (
+                  <button
+                    type="button"
+                    onClick={() => handleGoToCard(toast)}
+                    className="h-8 px-3.5 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-[0.98] shrink-0"
+                  >
+                    <span>К карточке</span>
+                    <ArrowRight className="w-3.5 h-3.5 text-[#00B956] shrink-0" />
+                  </button>
+                )}
+
+                {openScreenEventName && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenTargetScreen(toast, openScreenEventName)}
+                    className="h-8 px-3.5 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer active:scale-[0.98] shrink-0"
+                  >
+                    <span>Открыть</span>
+                    <ArrowRight className="w-3.5 h-3.5 text-[#0077FF] shrink-0" />
+                  </button>
+                )}
               </div>
-            </div>
+            )}
           </div>
         );
       })}

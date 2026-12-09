@@ -2,10 +2,7 @@ import React, { useState, useEffect } from 'react';
 import {
   X,
   Bell,
-  RotateCcw,
   Download,
-  Copy,
-  Check,
   HelpCircle,
   RotateCw,
   RefreshCw,
@@ -18,9 +15,9 @@ import {
 } from 'lucide-react';
 import { TimerSettings, ShiftStats, ClientLead, PushNotificationPosition, PearlAnimationMode } from '../types';
 import { playChimeSound, requestNotificationPermission, sendDesktopNotification } from '../utils/audioAlert';
-import { generateShiftReportText } from '../utils/storage';
 import {
   downloadAsarFile,
+  publishUpdateAsarToNetworkFolder,
   getInstalledAppVersion,
 } from '../utils/updateManager';
 
@@ -30,13 +27,14 @@ interface SettingsModalProps {
   settings: TimerSettings;
   onSaveSettings: (settings: TimerSettings) => void;
   stats: ShiftStats;
-  leads: ClientLead[];
-  onResetShift: () => void;
+  leads?: ClientLead[];
+  onResetShift?: () => void;
   onRestoreBackup?: () => boolean;
   onImportLeadsText?: (text: string) => number;
   onOpenGuide?: () => void;
   onOpenReleaseBanner?: () => void;
   isDevMode?: boolean;
+  isSupervisorReader?: boolean;
 }
 
 type SettingsTab = 'interface' | 'animations' | 'notifications' | 'shift' | 'updates';
@@ -71,12 +69,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   settings,
   onSaveSettings,
   stats,
-  leads,
-  onResetShift,
   onRestoreBackup,
   onImportLeadsText,
   onOpenReleaseBanner,
-  isDevMode = false,
+  isSupervisorReader = false,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTab>('interface');
 
@@ -88,12 +84,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const [soundEnabled, setSoundEnabled] = useState(settings.soundEnabled);
   const [volume, setVolume] = useState(settings.volume);
-  const [includeWithoutTpInSaved, setIncludeWithoutTpInSaved] = useState(
-    settings.includeWithoutTpInSaved !== false
-  );
-  const [includeEiInSaved, setIncludeEiInSaved] = useState(
-    settings.includeEiInSaved !== false
-  );
   const [enableNumbersAccounting, setEnableNumbersAccounting] = useState(
     settings.enableNumbersAccounting !== false
   );
@@ -107,7 +97,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     settings.pushPosition || 'top-right'
   );
   const [autoClearShiftAtMidnight, setAutoClearShiftAtMidnight] = useState(
-    settings.autoClearShiftAtMidnight !== false
+    isSupervisorReader ? settings.autoClearShiftAtMidnight !== false : true
   );
   const [pearlAnimationMode, setPearlAnimationMode] = useState<PearlAnimationMode>(
     settings.pearlAnimationMode || 'auto'
@@ -119,8 +109,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     return false;
   });
 
-  const [reportCopied, setReportCopied] = useState(false);
-  const [confirmReset, setConfirmReset] = useState(false);
   const [showCollapseTooltip, setShowCollapseTooltip] = useState(false);
   const [showKpiFontTooltip, setShowKpiFontTooltip] = useState(false);
   const [restoreFeedback, setRestoreFeedback] = useState<string | null>(null);
@@ -128,14 +116,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [importText, setImportText] = useState('');
   const [importResultMsg, setImportResultMsg] = useState<string | null>(null);
   const [downloadDone, setDownloadDone] = useState(false);
-  const [downloadAppDone, setDownloadAppDone] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const [isDownloadingAsar, setIsDownloadingAsar] = useState(false);
-  const [isDownloadingAppAsar, setIsDownloadingAppAsar] = useState(false);
+  const [isPublishingUpdate, setIsPublishingUpdate] = useState(false);
+  const [publishSuccessPath, setPublishSuccessPath] = useState<string | null>(null);
+  const [publishError, setPublishError] = useState<string | null>(null);
   const [shellInfo, setShellInfo] = useState<{
     execPath?: string;
+    exeDir?: string;
     resourcesPath?: string;
     appAsarPath?: string;
+    activeUpdateAsar?: string | null;
+    builtVersion?: string;
+    activeVersion?: string;
+    updateSource?: 'network' | 'local' | 'builtin';
+    isPortable?: boolean;
     hasExternalOverlays?: boolean;
     buildTag?: string;
   } | null>(null);
@@ -149,13 +144,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setHeaderCollapseAnimationEnabled(settings.headerCollapseAnimationEnabled !== false);
       setSoundEnabled(settings.soundEnabled);
       setVolume(settings.volume);
-      setIncludeWithoutTpInSaved(settings.includeWithoutTpInSaved !== false);
-      setIncludeEiInSaved(settings.includeEiInSaved !== false);
       setEnableNumbersAccounting(settings.enableNumbersAccounting !== false);
       setKpiFontWeight(settings.kpiFontWeight || 'normal');
       setEnablePushNotifications(settings.enablePushNotifications !== false);
       setPushPosition(settings.pushPosition || 'top-right');
-      setAutoClearShiftAtMidnight(settings.autoClearShiftAtMidnight !== false);
+      setAutoClearShiftAtMidnight(
+        isSupervisorReader ? settings.autoClearShiftAtMidnight !== false : true
+      );
       setPearlAnimationMode(settings.pearlAnimationMode || 'auto');
       if (typeof window !== 'undefined' && 'Notification' in window) {
         setNotificationsGranted(Notification.permission === 'granted');
@@ -174,7 +169,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           .catch(() => {});
       }
     }
-  }, [isOpen, settings]);
+  }, [isOpen, settings, isSupervisorReader]);
 
   // Автосохранение всех индивидуальных настроек пользователя по умолчанию при любом изменении
   useEffect(() => {
@@ -185,13 +180,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       headerCollapseAnimationEnabled,
       soundEnabled,
       volume,
-      includeWithoutTpInSaved,
-      includeEiInSaved,
       enableNumbersAccounting,
       kpiFontWeight,
       enablePushNotifications,
       pushPosition,
-      autoClearShiftAtMidnight,
+      autoClearShiftAtMidnight: isSupervisorReader ? autoClearShiftAtMidnight : true,
       pearlAnimationMode,
     });
   }, [
@@ -200,14 +193,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     headerCollapseAnimationEnabled,
     soundEnabled,
     volume,
-    includeWithoutTpInSaved,
-    includeEiInSaved,
     enableNumbersAccounting,
     kpiFontWeight,
     enablePushNotifications,
     pushPosition,
     autoClearShiftAtMidnight,
     pearlAnimationMode,
+    isSupervisorReader,
   ]);
 
   if (!isOpen) return null;
@@ -219,13 +211,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       headerCollapseAnimationEnabled,
       soundEnabled,
       volume,
-      includeWithoutTpInSaved,
-      includeEiInSaved,
       enableNumbersAccounting,
       kpiFontWeight,
       enablePushNotifications,
       pushPosition,
-      autoClearShiftAtMidnight,
+      autoClearShiftAtMidnight: isSupervisorReader ? autoClearShiftAtMidnight : true,
       pearlAnimationMode,
     });
     onClose();
@@ -242,24 +232,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     } else {
       setNotificationsGranted(false);
     }
-  };
-
-  const handleCopyReport = () => {
-    const reportText = generateShiftReportText(stats, leads);
-    navigator.clipboard.writeText(reportText);
-    setReportCopied(true);
-    setTimeout(() => setReportCopied(false), 2000);
-  };
-
-  const handleDownloadReport = () => {
-    const reportText = generateShiftReportText(stats, leads);
-    const blob = new Blob([reportText], { type: 'text/plain;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `MTS_MNP_Report_${new Date().toISOString().slice(0, 10)}.txt`;
-    a.click();
-    URL.revokeObjectURL(url);
   };
 
   const triggerTestPush = (targetPos: PushNotificationPosition) => {
@@ -285,15 +257,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const installedVersion = getInstalledAppVersion();
-
-  const weightLabel =
-    kpiFontWeight === 'bold'
-      ? 'Жирный'
-      : kpiFontWeight === 'semibold'
-      ? 'П-жирный'
-      : kpiFontWeight === 'medium'
-      ? 'Средний'
-      : 'Обычный';
+  const effectiveAutoClearAtMidnight = isSupervisorReader ? autoClearShiftAtMidnight : true;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40 backdrop-blur-xs">
@@ -302,10 +266,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="px-6 py-4 border-b border-[#EBECEF] bg-white shrink-0 flex items-center justify-between">
           <div>
             <h3 className="text-lg font-bold text-[#1D2023] font-mts-extended">
-              Настройки рабочего места
+              Настройки
             </h3>
             <p className="text-xs text-[#626C77] mt-0.5">
-              Выберите нужный раздел на карточках ниже для настройки параметров
+              Выберите нужный раздел для настройки параметров
             </p>
           </div>
           <button
@@ -332,10 +296,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }`}
             >
               <div className="flex items-center justify-between w-full gap-1">
-                <span className="text-[11px] font-bold text-[#1D2023] uppercase tracking-wider truncate">
+                <span className="text-[11px] font-bold text-[#1D2023] uppercase whitespace-nowrap">
                   Интерфейс
                 </span>
-                <div className="w-6.5 h-6.5 rounded-full bg-blue-50 text-[#0077FF] flex items-center justify-center shrink-0">
+                <div className="w-6 h-6 rounded-full bg-blue-50 text-[#0077FF] flex items-center justify-center shrink-0">
                   <Sliders className="w-3.5 h-3.5" />
                 </div>
               </div>
@@ -345,7 +309,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </button>
 
-            {/* Карточка темы 2: АНИМАЦИИ ЖЕМЧУЖИНЫ */}
+            {/* Карточка темы 2: АНИМАЦИИ */}
             <button
               type="button"
               onClick={() => setActiveTab('animations')}
@@ -356,10 +320,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               }`}
             >
               <div className="flex items-center justify-between w-full gap-1">
-                <span className="text-[11px] font-bold text-[#1D2023] uppercase tracking-wider truncate">
+                <span className="text-[11px] font-bold text-[#1D2023] uppercase whitespace-nowrap">
                   Анимации
                 </span>
-                <div className="w-6.5 h-6.5 rounded-full bg-purple-50 text-purple-600 flex items-center justify-center shrink-0">
+                <div className="w-6 h-6 rounded-full bg-purple-50 text-purple-600 flex items-center justify-center shrink-0">
                   <Sparkles className="w-3.5 h-3.5" />
                 </div>
               </div>
@@ -380,21 +344,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </button>
 
-            {/* Карточка темы 2: ЗВУК И PUSH */}
+            {/* Карточка темы 3: УВЕДОМЛЕНИЯ */}
             <button
               type="button"
               onClick={() => setActiveTab('notifications')}
-              className={`text-left rounded-2xl p-3.5 bg-white border transition-all duration-200 cursor-pointer flex flex-col justify-between min-h-[78px] shadow-mts-card hover:shadow-mts-hover ${
+              className={`text-left rounded-2xl p-3 bg-white border transition-all duration-200 cursor-pointer flex flex-col justify-between min-h-[76px] shadow-mts-card hover:shadow-mts-hover ${
                 activeTab === 'notifications'
                   ? 'border-[#1D2023] ring-1 ring-[#1D2023]/10'
                   : 'border-[#F1F3F5]'
               }`}
             >
               <div className="flex items-center justify-between w-full gap-1">
-                <span className="text-[11px] font-bold text-[#1D2023] uppercase tracking-wider truncate">
-                  Звук и Push
+                <span className="text-[11px] font-bold text-[#1D2023] uppercase whitespace-nowrap">
+                  Уведомления
                 </span>
-                <div className="w-7 h-7 rounded-full bg-emerald-50 text-[#00B956] flex items-center justify-center shrink-0">
+                <div className="w-6 h-6 rounded-full bg-emerald-50 text-[#00B956] flex items-center justify-center shrink-0">
                   <Bell className="w-3.5 h-3.5" />
                 </div>
               </div>
@@ -404,45 +368,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             </button>
 
-            {/* Карточка темы 3: ДАННЫЕ */}
+            {/* Карточка темы 4: ДАННЫЕ */}
             <button
               type="button"
               onClick={() => setActiveTab('shift')}
-              className={`text-left rounded-2xl p-3.5 bg-white border transition-all duration-200 cursor-pointer flex flex-col justify-between min-h-[78px] shadow-mts-card hover:shadow-mts-hover ${
+              className={`text-left rounded-2xl p-3 bg-white border transition-all duration-200 cursor-pointer flex flex-col justify-between min-h-[76px] shadow-mts-card hover:shadow-mts-hover ${
                 activeTab === 'shift'
                   ? 'border-[#1D2023] ring-1 ring-[#1D2023]/10'
                   : 'border-[#F1F3F5]'
               }`}
             >
               <div className="flex items-center justify-between w-full gap-1">
-                <span className="text-[11px] font-bold text-[#1D2023] uppercase tracking-wider truncate">
+                <span className="text-[11px] font-bold text-[#1D2023] uppercase whitespace-nowrap">
                   Данные
                 </span>
-                <div className="w-7 h-7 rounded-full bg-[#FFF0F2] text-[#FF0023] flex items-center justify-center shrink-0">
+                <div className="w-6 h-6 rounded-full bg-[#FFF0F2] text-[#FF0023] flex items-center justify-center shrink-0">
                   <Database className="w-3.5 h-3.5" />
                 </div>
               </div>
 
               <div className="text-[11px] text-[#626C77] mt-1.5 truncate">
-                Автоочистка 00:00: <strong className="text-[#1D2023]">{autoClearShiftAtMidnight ? 'Вкл' : 'Выкл'}</strong>
+                Смена 00:00: <strong className="text-[#1D2023]">{effectiveAutoClearAtMidnight ? 'Вкл' : 'Выкл'}</strong>
               </div>
             </button>
 
-            {/* Карточка темы 4: ОБНОВЛЕНИЯ */}
+            {/* Карточка темы 5: СИСТЕМА */}
             <button
               type="button"
               onClick={() => setActiveTab('updates')}
-              className={`text-left rounded-2xl p-3.5 bg-white border transition-all duration-200 cursor-pointer flex flex-col justify-between min-h-[78px] shadow-mts-card hover:shadow-mts-hover ${
+              className={`text-left rounded-2xl p-3 bg-white border transition-all duration-200 cursor-pointer flex flex-col justify-between min-h-[76px] shadow-mts-card hover:shadow-mts-hover ${
                 activeTab === 'updates'
                   ? 'border-[#1D2023] ring-1 ring-[#1D2023]/10'
                   : 'border-[#F1F3F5]'
               }`}
             >
               <div className="flex items-center justify-between w-full gap-1">
-                <span className="text-[11px] font-bold text-[#1D2023] uppercase tracking-wider truncate">
-                  Обновления
+                <span className="text-[11px] font-bold text-[#1D2023] uppercase whitespace-nowrap">
+                  Система
                 </span>
-                <div className="w-7 h-7 rounded-full bg-gray-100 text-[#1D2023] flex items-center justify-center shrink-0">
+                <div className="w-6 h-6 rounded-full bg-gray-100 text-[#1D2023] flex items-center justify-center shrink-0">
                   <RefreshCw className="w-3.5 h-3.5" />
                 </div>
               </div>
@@ -597,38 +561,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
 
-              {/* Карточка 3: Формула сохранений (без лишнего подзаголовка) */}
-              <div className="bg-white rounded-3xl p-4 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between">
-                <div>
-                  <span className="text-xs font-bold text-[#1D2023] uppercase tracking-wider block">
-                    Формула сохранений
-                  </span>
-                </div>
-
-                <div className="pt-2.5 mt-3 border-t border-[#F1F3F5] space-y-2.5">
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs text-[#626C77] font-medium">
-                      Учитывать «Без смены ТП»
-                    </span>
-                    <ToggleSwitch
-                      checked={includeWithoutTpInSaved}
-                      onChange={setIncludeWithoutTpInSaved}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs text-[#626C77] font-medium">
-                      Учитывать «ЕИ» (Единичный инцидент)
-                    </span>
-                    <ToggleSwitch
-                      checked={includeEiInSaved}
-                      onChange={setIncludeEiInSaved}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Карточка 4: Элементы экрана (без лишнего подзаголовка) */}
-              <div className="bg-white rounded-3xl p-4 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between">
+              {/* Карточка 3: Элементы экрана */}
+              <div className="bg-white rounded-3xl p-4 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between sm:col-span-2">
                 <div>
                   <span className="text-xs font-bold text-[#1D2023] uppercase tracking-wider block">
                     Элементы экрана
@@ -652,15 +586,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <ToggleSwitch
                       checked={headerCollapseAnimationEnabled}
                       onChange={setHeaderCollapseAnimationEnabled}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between gap-3">
-                    <span className="text-xs text-[#626C77] font-medium">
-                      Полная анимация Жемчужины
-                    </span>
-                    <ToggleSwitch
-                      checked={pearlAnimationMode !== 'off'}
-                      onChange={(enabled) => setPearlAnimationMode(enabled ? 'auto' : 'off')}
                     />
                   </div>
                 </div>
@@ -878,7 +803,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                 <div className="pt-2.5 mt-3 border-t border-[#F1F3F5] flex items-center justify-between">
                   <span className="text-xs text-[#626C77]">
-                    {notificationsGranted ? 'Разрешение активно' : 'Требуется разрешение браузера'}
+                    {notificationsGranted ? 'Разрешение активно' : 'Системные баннеры Windows'}
                   </span>
                   <button
                     type="button"
@@ -903,92 +828,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* РАЗДЕЛ 3: СМЕНА И ДАННЫЕ */}
           {activeTab === 'shift' && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              {/* Карточка 1: Отчёт смены */}
-              <div className="bg-white rounded-3xl p-4 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between">
-                <div>
-                  <span className="text-xs font-bold text-[#1D2023] uppercase tracking-wider block">
-                    Отчёт смены
-                  </span>
-                  <p className="text-xs text-[#626C77] mt-1">
-                    Звонков: {stats.totalCallsCount} • Сохранено: {stats.savedCount} ({stats.conversionRate.toFixed(1)}%)
-                  </p>
-                </div>
-
-                <div className="pt-2.5 mt-3 border-t border-[#F1F3F5] flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={handleCopyReport}
-                    className="flex-1 h-8 px-4 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-                  >
-                    {reportCopied ? (
-                      <Check className="w-3.5 h-3.5 text-emerald-500" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>{reportCopied ? 'Скопировано!' : 'Скопировать отчёт'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleDownloadReport}
-                    className="h-8 px-4 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
-                  >
-                    <Download className="w-3.5 h-3.5 text-[#626C77]" />
-                    <span>.txt</span>
-                  </button>
-                </div>
-              </div>
-
-              {/* Карточка 2: Завершение, автоочистка после 00:00 и сброс смены */}
-              <div className="bg-white rounded-3xl p-4 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between">
+              {/* Карточка 1: Автозакрытие смены в 00:00 МСК (зафиксировано для операторов) */}
+              <div className="bg-white rounded-3xl p-4 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between sm:col-span-2">
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <span className="text-xs font-bold text-[#1D2023] uppercase tracking-wider block">
-                      Автоочистка смены (00:00)
+                      Автоочистка смены в 00:00 МСК
                     </span>
                     <p className="text-xs text-[#626C77] mt-1">
-                      Ежедневная очистка карточек KPI и очереди после 00:00
+                      Ежедневное закрытие и очистка очереди после 00:00 по московскому времени
                     </p>
+                    {!isSupervisorReader && (
+                      <p className="text-[11px] text-[#8C95A0] mt-1">
+                        Фиксированный параметр безопасности смены для экспертов
+                      </p>
+                    )}
                   </div>
                   <ToggleSwitch
-                    checked={autoClearShiftAtMidnight}
-                    onChange={setAutoClearShiftAtMidnight}
+                    checked={effectiveAutoClearAtMidnight}
+                    disabled={!isSupervisorReader}
+                    onChange={(enabled) => {
+                      if (isSupervisorReader) {
+                        setAutoClearShiftAtMidnight(enabled);
+                      }
+                    }}
                   />
-                </div>
-
-                <div className="pt-2.5 mt-3 border-t border-[#F1F3F5] flex items-center justify-between">
-                  {confirmReset ? (
-                    <div className="flex items-center justify-between w-full gap-2">
-                      <span className="text-xs text-[#E30613] font-bold">Подтвердить сброс?</span>
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onResetShift();
-                            setConfirmReset(false);
-                          }}
-                          className="h-8 px-4 bg-[#FF0023] hover:bg-[#E30613] text-white rounded-full text-xs font-bold cursor-pointer transition-colors"
-                        >
-                          Да, сбросить
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setConfirmReset(false)}
-                          className="h-8 px-4 bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] rounded-full text-xs font-bold cursor-pointer transition-colors"
-                        >
-                          Отмена
-                        </button>
-                      </div>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setConfirmReset(true)}
-                      className="w-full h-8 px-4 rounded-full bg-[#F5F6F8] hover:bg-rose-50 text-[#1D2023] hover:text-[#FF0023] text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5 text-[#626C77]" />
-                      <span>Сбросить счётчики смены сейчас</span>
-                    </button>
-                  )}
                 </div>
               </div>
 
@@ -1096,182 +960,215 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* РАЗДЕЛ 4: ОБНОВЛЕНИЯ (ТОЛЬКО ЧЕРЕЗ UPDATE.ASAR / APP.ASAR) */}
-          {activeTab === 'updates' && (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              {/* Карточка 1: Скачивание архива обновления update.asar */}
-              <div className="bg-white rounded-3xl p-4 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between">
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#1D2023] uppercase tracking-wider">
-                      Пакеты обновления (ASAR)
-                    </span>
-                    <span className="text-[11px] font-semibold text-[#626C77]">
-                      v{installedVersion}
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#626C77] mt-1">
-                    Скачивание бинарного архива для обновления настольной версии (.exe)
-                  </p>
-                </div>
-
-                <div className="my-3 space-y-2">
-                  {typeof window !== 'undefined' &&
-                    Boolean((window as unknown as { electronAPI?: { isElectron?: boolean } }).electronAPI?.isElectron) &&
-                    (!Boolean((window as unknown as { electronAPI?: { hasExternalOverlays?: boolean } }).electronAPI?.hasExternalOverlays) ? (
-                      <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-snug space-y-1">
-                        <div>
-                          <strong className="font-bold">Запущена старая оболочка .exe:</strong> этот запуск использует старое ядро без выносных окон. Запустите <code>.exe</code> из папки, где вы заменили <code>resources\app.asar</code>.
-                        </div>
-                        <div className="text-[10px] font-mono text-amber-800/90 break-all">
-                          Текущий путь: {decodeURIComponent(window.location.href)}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] text-emerald-900 leading-snug space-y-0.5">
-                        <div className="font-bold">Ядро выносных окон активно ({shellInfo?.buildTag || '2.9.0'})</div>
-                        {shellInfo?.appAsarPath && (
-                          <div className="text-[10px] text-emerald-800/90 break-all font-mono">
-                            {shellInfo.appAsarPath}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-
-                  <button
-                    type="button"
-                    disabled={isDownloadingAsar}
-                    onClick={async () => {
-                      setIsDownloadingAsar(true);
-                      setDownloadError(null);
-                      try {
-                        await downloadAsarFile('update.asar');
-                        setDownloadDone(true);
-                        setTimeout(() => setDownloadDone(false), 3500);
-                      } catch (e) {
-                        const msg = e instanceof Error ? e.message : 'Не удалось скачать update.asar';
-                        setDownloadError(msg);
-                        console.error('Ошибка скачивания update.asar:', e);
-                      } finally {
-                        setIsDownloadingAsar(false);
-                      }
-                    }}
-                    className={`w-full h-9 px-4 rounded-full text-white text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5 shadow-2xs ${
-                      downloadDone
-                        ? 'bg-[#00B956] hover:bg-[#00A34B]'
-                        : 'bg-[#1D2023] hover:bg-[#2F3338]'
-                    } ${isDownloadingAsar ? 'opacity-70 cursor-wait' : ''}`}
-                  >
-                    {downloadDone ? (
-                      <>
-                        <FileCheck className="w-4 h-4 text-white" />
-                        <span>Скачано! (update.asar)</span>
-                      </>
-                    ) : (
-                      <>
-                        <Download className="w-4 h-4 text-white" />
-                        <span>
-                          {isDownloadingAsar
-                            ? 'Загрузка update.asar...'
-                            : 'Скачать update.asar (рядом с .exe)'}
-                        </span>
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    disabled={isDownloadingAppAsar}
-                    onClick={async () => {
-                      setIsDownloadingAppAsar(true);
-                      setDownloadError(null);
-                      try {
-                        await downloadAsarFile('app.asar');
-                        setDownloadAppDone(true);
-                        setTimeout(() => setDownloadAppDone(false), 3500);
-                      } catch (e) {
-                        const msg = e instanceof Error ? e.message : 'Не удалось скачать app.asar';
-                        setDownloadError(msg);
-                        console.error('Ошибка скачивания app.asar:', e);
-                      } finally {
-                        setIsDownloadingAppAsar(false);
-                      }
-                    }}
-                    className={`w-full h-9 px-4 rounded-full text-xs font-bold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
-                      downloadAppDone
-                        ? 'bg-[#00B956] text-white'
-                        : 'bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023]'
-                    } ${isDownloadingAppAsar ? 'opacity-70 cursor-wait' : ''}`}
-                  >
-                    <FileCheck className={`w-4 h-4 ${downloadAppDone ? 'text-white' : 'text-emerald-600'}`} />
-                    <span>
-                      {downloadAppDone
-                        ? 'Скачано! (app.asar)'
-                        : isDownloadingAppAsar
-                        ? 'Загрузка app.asar...'
-                        : 'Скачать app.asar (в папку resources)'}
-                    </span>
-                  </button>
-
-                  {downloadError && (
-                    <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] font-medium text-[#E30613] leading-snug">
-                      {downloadError}
+          {/* РАЗДЕЛ 4: СИСТЕМА И ОБНОВЛЕНИЯ */}
+          {activeTab === 'updates' &&
+            (isSupervisorReader ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                {/* Карточка 1: Публикация и скачивание update.asar (только РГ / ВС) */}
+                <div className="bg-white rounded-xl p-4 border border-[#E2E8F0] shadow-mts-card flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[#0F172A] uppercase tracking-wider">
+                        Пакет обновления
+                      </span>
+                      <span className="text-[11px] font-semibold text-[#64748B] tabular-nums">
+                        v{shellInfo?.activeVersion || installedVersion}
+                      </span>
                     </div>
-                  )}
-                </div>
+                    <p className="text-xs text-[#64748B] mt-1">
+                      Обновление настольного файла MTC_MNP.exe через пакет update.asar
+                    </p>
+                  </div>
 
-                <div className="pt-2 border-t border-[#F1F3F5] flex items-center justify-between text-[11px] text-[#8C95A0]">
-                  <span>Автообновление при старте .exe</span>
-                  <span className="text-[#00B956] font-semibold">Актуально</span>
-                </div>
-              </div>
+                  <div className="my-3 space-y-2">
+                    {typeof window !== 'undefined' &&
+                      Boolean(
+                        (window as unknown as { electronAPI?: { isElectron?: boolean } }).electronAPI
+                          ?.isElectron
+                      ) && (
+                        <div className="p-2.5 rounded-lg bg-[#DCFCE7] border border-emerald-200 text-[11px] text-[#166534] leading-snug space-y-0.5">
+                          <div className="font-semibold">
+                            {shellInfo?.activeUpdateAsar
+                              ? `Активен внешний пакет update.asar`
+                              : `Запущена встроенная сборка MTC_MNP.exe`}
+                          </div>
+                          {(shellInfo?.activeUpdateAsar || shellInfo?.exeDir) && (
+                            <div className="text-[10px] text-[#166534]/85 break-all font-mono">
+                              {shellInfo?.activeUpdateAsar || shellInfo?.exeDir}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
-              {/* Карточка 2: Инструкция по установке update.asar */}
-              <div className="bg-white rounded-3xl p-4 border border-[#F1F3F5] shadow-mts-card flex flex-col justify-between">
-                <div>
-                  <span className="text-xs font-bold text-[#1D2023] uppercase tracking-wider block">
-                    Как установить обновление
-                  </span>
-                  <p className="text-xs text-[#626C77] mt-1">
-                    Обновление рабочего места через архив ASAR
-                  </p>
-                </div>
-
-                <div className="my-3 p-3 rounded-2xl bg-[#F8F9FA] border border-[#EBECEF] text-[11px] text-[#626C77] leading-relaxed space-y-1.5">
-                  <p>
-                    <strong className="text-[#1D2023]">1.</strong> Для полного обновления (включая выносные окна «Кальки» и «Таймера Ready» поверх программ) скачайте{' '}
-                    <strong className="text-[#1D2023]">app.asar</strong> и замените им файл в папке{' '}
-                    <strong className="text-[#1D2023]">resources</strong> рядом с{' '}
-                    <strong className="text-[#1D2023]">.exe</strong>.
-                  </p>
-                  <p>
-                    <strong className="text-[#1D2023]">2.</strong> Для быстрого обновления интерфейса положите{' '}
-                    <strong className="text-[#1D2023]">update.asar</strong> рядом с файлом программы{' '}
-                    <strong className="text-[#1D2023]">.exe</strong>.
-                  </p>
-                  <p>
-                    <strong className="text-[#1D2023]">3.</strong> Перезапустите программу — новая версия применится с сохранением всех ваших карточек и настроек.
-                  </p>
-                </div>
-
-                <div className="pt-2 border-t border-[#F1F3F5] flex items-center justify-between gap-2 text-[11px] text-[#8C95A0]">
-                  <span>Накопительный пакет v{installedVersion}</span>
-                  {onOpenReleaseBanner && (
                     <button
                       type="button"
-                      onClick={() => {
-                        onClose();
-                        onOpenReleaseBanner();
+                      disabled={isPublishingUpdate}
+                      onClick={async () => {
+                        setIsPublishingUpdate(true);
+                        setPublishError(null);
+                        setPublishSuccessPath(null);
+                        try {
+                          const res = await publishUpdateAsarToNetworkFolder();
+                          setPublishSuccessPath(res.targetPath || 'updates/update.asar');
+                          setTimeout(() => setPublishSuccessPath(null), 5000);
+                        } catch (e) {
+                          const msg =
+                            e instanceof Error
+                              ? e.message
+                              : 'Не удалось выложить update.asar в сетевую папку';
+                          setPublishError(msg);
+                        } finally {
+                          setIsPublishingUpdate(false);
+                        }
                       }}
-                      className="text-[#1D2023] hover:text-[#0077FF] font-bold transition-colors cursor-pointer"
+                      className={`w-full h-9 px-4 rounded-lg text-white text-xs font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                        publishSuccessPath
+                          ? 'bg-[#00B956] hover:bg-[#00A34B]'
+                          : 'bg-[#2563EB] hover:bg-[#1D4ED8]'
+                      } ${isPublishingUpdate ? 'opacity-70 cursor-wait' : ''}`}
                     >
-                      Что нового в v{installedVersion} →
+                      {publishSuccessPath ? (
+                        <>
+                          <FileCheck className="w-4 h-4 text-white" />
+                          <span>Обновление выложено в сеть</span>
+                        </>
+                      ) : (
+                        <>
+                          <Upload className="w-4 h-4 text-white" />
+                          <span>
+                            {isPublishingUpdate
+                              ? 'Публикация в сетевую папку...'
+                              : 'Выложить update.asar в сетевую папку'}
+                          </span>
+                        </>
+                      )}
                     </button>
-                  )}
+
+                    <button
+                      type="button"
+                      disabled={isDownloadingAsar}
+                      onClick={async () => {
+                        setIsDownloadingAsar(true);
+                        setDownloadError(null);
+                        try {
+                          await downloadAsarFile('update.asar');
+                          setDownloadDone(true);
+                          setTimeout(() => setDownloadDone(false), 3500);
+                        } catch (e) {
+                          const msg = e instanceof Error ? e.message : 'Не удалось скачать update.asar';
+                          setDownloadError(msg);
+                        } finally {
+                          setIsDownloadingAsar(false);
+                        }
+                      }}
+                      className={`w-full h-9 px-4 rounded-lg border text-xs font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                        downloadDone
+                          ? 'bg-[#DCFCE7] border-emerald-300 text-[#166534]'
+                          : 'bg-white border-[#E2E8F0] hover:bg-[#F8FAFC] text-[#0F172A]'
+                      } ${isDownloadingAsar ? 'opacity-70 cursor-wait' : ''}`}
+                    >
+                      {downloadDone ? (
+                        <>
+                          <FileCheck className="w-4 h-4 text-[#166534]" />
+                          <span>Файл update.asar скачан</span>
+                        </>
+                      ) : (
+                        <>
+                          <Download className="w-4 h-4 text-[#64748B]" />
+                          <span>
+                            {isDownloadingAsar ? 'Загрузка update.asar...' : 'Скачать update.asar'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    {publishSuccessPath && (
+                      <div className="p-2.5 rounded-lg bg-[#DCFCE7] border border-emerald-200 text-[11px] font-medium text-[#166534] leading-snug break-all">
+                        Готово: {publishSuccessPath}
+                      </div>
+                    )}
+
+                    {(publishError || downloadError) && (
+                      <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] font-medium text-[#E30613] leading-snug">
+                        {publishError || downloadError}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="pt-2 border-t border-[#F1F3F5] flex items-center justify-between text-[11px] text-[#64748B]">
+                    <span>Автосинхронизация при старте</span>
+                    <span className="text-[#166534] font-semibold">Активно</span>
+                  </div>
+                </div>
+
+                {/* Карточка 2: Инструкция по обновлению через update.asar */}
+                <div className="bg-white rounded-xl p-4 border border-[#E2E8F0] shadow-mts-card flex flex-col justify-between">
+                  <div>
+                    <span className="text-xs font-semibold text-[#0F172A] uppercase tracking-wider block">
+                      Распространение обновления
+                    </span>
+                    <p className="text-xs text-[#64748B] mt-1">
+                      Единое обновление для всех рабочих мест УРМ
+                    </p>
+                  </div>
+
+                  <div className="my-3 p-3 rounded-lg bg-[#F8FAFC] border border-[#E2E8F0] text-[12px] text-[#0F172A] leading-relaxed space-y-2">
+                    <p>
+                      Для обновления всей группы достаточно поместить{' '}
+                      <strong className="font-semibold">update.asar</strong> в сетевую папку (или
+                      рядом с <strong className="font-semibold">MTC_MNP.exe</strong> на локальном
+                      ПК).
+                    </p>
+                    <p className="text-[11px] text-[#64748B]">
+                      При запуске MTC_MNP.exe автоматически проверяет папку updates в сетевом
+                      хранилище и применяет новую версию с сохранением всех заявок и настроек.
+                    </p>
+                  </div>
+
+                  <div className="pt-2 border-t border-[#F1F3F5] flex items-center justify-between gap-2 text-[11px] text-[#64748B]">
+                    <span className="tabular-nums">Версия v{installedVersion}</span>
+                    {onOpenReleaseBanner && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenReleaseBanner();
+                        }}
+                        className="text-[#0F172A] hover:text-[#2563EB] font-semibold transition-colors cursor-pointer"
+                      >
+                        Что нового →
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            ) : (
+              <div className="bg-white rounded-3xl p-5 border border-[#F1F3F5] shadow-mts-card flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <span className="text-xs font-bold text-[#1D2023] uppercase tracking-wider block">
+                    Версия приложения
+                  </span>
+                  <div className="mt-1.5 flex items-center gap-2 text-sm font-bold text-[#1D2023] tabular-nums">
+                    <span>v{installedVersion}</span>
+                    <span className="text-[#CBD5E1]">·</span>
+                    <span className="text-[#00B956] font-semibold">Актуально</span>
+                  </div>
+                </div>
+
+                {onOpenReleaseBanner && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenReleaseBanner();
+                    }}
+                    className="h-9 px-4 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    Что нового в v{installedVersion}
+                  </button>
+                )}
+              </div>
+            ))}
         </div>
 
         {/* Нижняя панель кнопок */}

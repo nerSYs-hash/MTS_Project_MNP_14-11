@@ -8,8 +8,12 @@
 const fs = require('fs');
 const path = require('path');
 
-const version = process.argv[2] || '2.8.0';
 const rootDir = path.join(__dirname, '..');
+const rootPkgPath = path.join(rootDir, 'package.json');
+const rootPkgVersion = fs.existsSync(rootPkgPath)
+  ? JSON.parse(fs.readFileSync(rootPkgPath, 'utf-8')).version || '2.9.0'
+  : '2.9.0';
+const version = process.argv[2] || rootPkgVersion;
 const publicDir = path.join(rootDir, 'public');
 const distDir = path.join(rootDir, 'dist');
 const stageDir = path.join(rootDir, '.asar-stage');
@@ -117,17 +121,34 @@ if (fs.existsSync(distDir)) {
       fs.copyFileSync(preloadCjsSrc, path.join(stageElectronDir, 'preload.cjs'));
     }
 
+    const buildTime = Date.now();
     const pkgJsonSrc = path.join(rootDir, 'package.json');
     if (fs.existsSync(pkgJsonSrc)) {
       const pkgObj = JSON.parse(fs.readFileSync(pkgJsonSrc, 'utf-8'));
       pkgObj.version = version;
-      pkgObj.buildTime = Date.now();
+      pkgObj.buildTime = buildTime;
       fs.writeFileSync(
         path.join(stageDir, 'package.json'),
         JSON.stringify(pkgObj, null, 2),
         'utf-8'
       );
     }
+
+    fs.writeFileSync(
+      path.join(stageDir, 'manifest.json'),
+      JSON.stringify(
+        {
+          appId: 'ru.mts.mnp.retention',
+          name: 'MTC_MNP',
+          version,
+          buildTime,
+          entry: 'dist/index.html',
+        },
+        null,
+        2
+      ),
+      'utf-8'
+    );
 
     const asar = require('@electron/asar');
     const updateAsarDest = path.join(publicDir, 'update.asar');
@@ -148,9 +169,10 @@ if (fs.existsSync(distDir)) {
         const hasMain = entries.includes('/electron/main.cjs');
         const hasPreload = entries.includes('/electron/preload.cjs');
         const hasDistHtml = entries.includes('/dist/index.html');
-        if (!hasMain || !hasPreload || !hasDistHtml) {
+        const hasManifest = entries.includes('/manifest.json');
+        if (!hasMain || !hasPreload || !hasDistHtml || !hasManifest) {
           throw new Error(
-            `Неполный архив update.asar: main=${hasMain}, preload=${hasPreload}, distHtml=${hasDistHtml}`
+            `Неполный архив update.asar: main=${hasMain}, preload=${hasPreload}, distHtml=${hasDistHtml}, manifest=${hasManifest}`
           );
         }
 

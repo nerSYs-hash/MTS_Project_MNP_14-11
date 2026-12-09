@@ -1,12 +1,23 @@
 import React, { useState } from 'react';
-import { Share2, Copy } from 'lucide-react';
+import { Share2, Copy, Send } from 'lucide-react';
 import { ClientLead, CallStatus } from '../types';
 import { ClientCard } from './ClientCard';
 import {
+  buildSharePackagePayload,
   createSharePackageLink,
   loadSenderNameFromStorage,
+  sendLeadPackageToNetworkFolder,
   writeMtsTokenToClipboard,
 } from '../utils/cardSharing';
+import { loadUrmSyncConfig } from '../utils/urmStatSync';
+import { loadActiveAccountSession } from './SupervisorAccessModal';
+import { NetworkRecipientPicker } from './NetworkRecipientPicker';
+
+interface RecipientSelection {
+  id: string;
+  name: string;
+  group: string;
+}
 
 interface ClientQueueProps {
   leads: ClientLead[];
@@ -23,7 +34,7 @@ interface ClientQueueProps {
   onDeleteLead: (id: string) => void;
   onUpdateNotes: (id: string, notes: string) => void;
   onUpdateLead?: (id: string, updates: Partial<ClientLead>) => void;
-  onMarkLeadsSharedOut?: (leadIds: string[], senderName: string) => void;
+  onMarkLeadsSharedOut?: (leadIds: string[], senderName: string, recipientName?: string) => void;
   getRemainingTime: (targetTimestamp: number | null) => {
     totalSeconds: number;
     isExpired: boolean;
@@ -52,6 +63,8 @@ export const ClientQueue: React.FC<ClientQueueProps> = ({
   const [isShareSelectionMode, setIsShareSelectionMode] = useState(false);
   const [selectedLeadIds, setSelectedLeadIds] = useState<string[]>([]);
   const [shareExitStage, setShareExitStage] = useState<'idle' | 'blurring' | 'swiping'>('idle');
+  const [selectedRecipient, setSelectedRecipient] = useState<RecipientSelection | null>(null);
+  const [isSendingOverNetwork, setIsSendingOverNetwork] = useState(false);
 
   // Сортировка очереди:
   // - Завершенные (сохранен/отказ) уходят в конец общего списка
@@ -151,14 +164,46 @@ export const ClientQueue: React.FC<ClientQueueProps> = ({
     }
   };
 
+  const resolveCurrentSenderIdentity = () => {
+    const session = loadActiveAccountSession();
+    const cfg = loadUrmSyncConfig();
+    const senderName =
+      session?.fullName?.trim() ||
+      loadSenderNameFromStorage().trim() ||
+      cfg.operatorName?.trim() ||
+      session?.login?.trim() ||
+      '';
+    const senderOperatorId =
+      session?.login?.trim() || cfg.operatorId?.trim() || '';
+    return { senderName, senderOperatorId };
+  };
+
+  const runShareExitAnimation = (chosenIds: string[], senderName: string, recipientName?: string) => {
+    // Этап 1: вся карточка контакта блюрится, выделение заблокировано
+    setShareExitStage('blurring');
+
+    // Этап 2: через 320 мс — анимация удаления (сдвиг в правую сторону)
+    setTimeout(() => {
+      setShareExitStage('swiping');
+    }, 320);
+
+    // Этап 3: завершение анимации сдвига вправо и удаление из очереди
+    setTimeout(() => {
+      onMarkLeadsSharedOut?.(chosenIds, senderName, recipientName);
+      setShareExitStage('idle');
+      setSelectedLeadIds([]);
+      setIsShareSelectionMode(false);
+    }, 620);
+  };
+
   const handleCopyShareLink = async () => {
-    if (shareExitStage !== 'idle') return;
+    if (shareExitStage !== 'idle' || isSendingOverNetwork) return;
     const chosenLeads = leads.filter((l) => selectedLeadIds.includes(l.id));
     if (chosenLeads.length === 0) return;
 
     const chosenIds = chosenLeads.map((l) => l.id);
-    const currentSenderName = loadSenderNameFromStorage();
-    const linkToken = createSharePackageLink(chosenLeads, currentSenderName);
+    const { senderName, senderOperatorId } = resolveCurrentSenderIdentity();
+    const linkToken = createSharePackageLink(chosenLeads, senderName, undefined, senderOperatorId);
     await writeMtsTokenToClipboard(linkToken);
 
     window.dispatchEvent(
@@ -179,21 +224,68 @@ export const ClientQueue: React.FC<ClientQueueProps> = ({
       })
     );
 
-    // Этап 1: вся карточка контакта блюрится, выделение заблокировано
-    setShareExitStage('blurring');
+    runShareExitAnimation(chosenIds, senderName);
+  };
 
-    // Этап 2: через 320 мс — анимация удаления (сдвиг в правую сторону)
-    setTimeout(() => {
-      setShareExitStage('swiping');
-    }, 320);
+  const handleSendViaNetwork = async () => {
+    if (shareExitStage !== 'idle' || isSendingOverNetwork) return;
+    const chosenLeads = leads.filter((l) => selectedLeadIds.includes(l.id));
+    if (chosenLeads.length === 0 || !selectedRecipient || selectedRecipient.id === 'all') return;
 
-    // Этап 3: завершение анимации сдвига вправо и удаление из очереди
-    setTimeout(() => {
-      onMarkLeadsSharedOut?.(chosenIds, currentSenderName);
-      setShareExitStage('idle');
-      setSelectedLeadIds([]);
-      setIsShareSelectionMode(false);
-    }, 620);
+    setIsSendingOverNetwork(true);
+    try {
+      const { senderName, senderOperatorId } = resolveCurrentSenderIdentity();
+      const pkg = buildSharePackagePayload(chosenLeads, senderName, undefined, senderOperatorId);
+      const res = await sendLeadPackageToNetworkFolder(
+        pkg,
+        selectedRecipient.id,
+        selectedRecipient.name
+      );
+
+      if (!res.ok) {
+        window.dispatchEvent(
+          new CustomEvent('mts-inapp-toast', {
+            detail: {
+              id: `share_net_err_${Date.now()}`,
+              kind: 'share_receipt_credited',
+              phone: 'Сетевая передача',
+              badgeText: 'Ошибка сети',
+              title: 'Не удалось отправить по сети',
+              subtitle: res.error || 'Подключите общую сетевую папку в статистике',
+              autoDismissMs: 5000,
+              timestamp: Date.now(),
+            },
+          })
+        );
+        return;
+      }
+
+      window.dispatchEvent(
+        new CustomEvent('mts-inapp-toast', {
+          detail: {
+            id: `share_net_ok_${Date.now()}`,
+            kind: 'share_receipt_credited',
+            phone:
+              chosenLeads.length === 1
+                ? chosenLeads[0].phone
+                : `Контактов: ${chosenLeads.length} шт.`,
+            badgeText: 'Отправлено',
+            title: 'Передано по сети',
+            subtitle: `Получатель: ${selectedRecipient.name}`,
+            autoDismissMs: 4500,
+            timestamp: Date.now(),
+          },
+        })
+      );
+
+      runShareExitAnimation(
+        chosenLeads.map((l) => l.id),
+        senderName,
+        selectedRecipient.name
+      );
+    } finally {
+      setIsSendingOverNetwork(false);
+    }
   };
 
   return (
@@ -331,27 +423,65 @@ export const ClientQueue: React.FC<ClientQueueProps> = ({
           </div>
         </div>
 
-        {/* Лаконичная серая панель передачи контактов (2.Б — только две серые кнопки без обводки) */}
+        {/* Панель выбора получателя и отправки карточек по сети или ссылкой */}
         {isShareSelectionMode && (
-          <div className="pt-3 border-t border-[#F1F3F5] flex flex-wrap items-center justify-between gap-2.5 animate-in fade-in duration-200">
-            <button
-              type="button"
-              onClick={handleToggleSelectAllFiltered}
-              disabled={filteredLeads.length === 0 || shareExitStage !== 'idle'}
-              className="h-9 px-3.5 rounded-xl bg-[#F1F3F5] hover:bg-[#E5E7EB] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-bold text-[#1D2023] border-0 transition-colors cursor-pointer"
-            >
-              {areAllFilteredSelected ? 'Снять выделение' : 'Выбрать все'}
-            </button>
+          <div className="pt-3 border-t border-[#E2E8F0] space-y-3 animate-in fade-in duration-200">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleToggleSelectAllFiltered}
+                  disabled={filteredLeads.length === 0 || shareExitStage !== 'idle' || isSendingOverNetwork}
+                  className="h-9 px-3.5 rounded-lg bg-white hover:bg-[#F8FAFC] disabled:opacity-50 disabled:cursor-not-allowed text-xs font-semibold text-[#0F172A] border border-[#E2E8F0] transition-colors cursor-pointer"
+                >
+                  {areAllFilteredSelected ? 'Снять выделение' : 'Выбрать все'}
+                </button>
+                {selectedRecipient && (
+                  <span className="text-xs font-semibold text-[#1D2023] px-2.5 py-1 rounded-lg bg-[#F4F5F7]">
+                    Получатель: {selectedRecipient.name}
+                  </span>
+                )}
+              </div>
 
-            <button
-              type="button"
-              disabled={selectedLeadIds.length === 0 || shareExitStage !== 'idle'}
-              onClick={handleCopyShareLink}
-              className="h-9 px-4 rounded-xl bg-[#F1F3F5] hover:bg-[#E5E7EB] disabled:opacity-45 text-[#1D2023] text-xs font-bold border-0 flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed ml-auto"
-            >
-              <Copy className="w-3.5 h-3.5 text-[#626C77]" />
-              <span>Сформировать ссылку</span>
-            </button>
+              <div className="flex flex-wrap items-center gap-2 ml-auto">
+                <button
+                  type="button"
+                  disabled={selectedLeadIds.length === 0 || shareExitStage !== 'idle' || isSendingOverNetwork}
+                  onClick={handleCopyShareLink}
+                  className="h-9 px-3.5 rounded-lg bg-white hover:bg-[#F8FAFC] disabled:opacity-45 text-[#0F172A] text-xs font-semibold border border-[#E2E8F0] flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <Copy className="w-3.5 h-3.5 text-[#64748B]" />
+                  <span>Сформировать ссылку</span>
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    selectedLeadIds.length === 0 ||
+                    !selectedRecipient ||
+                    selectedRecipient.id === 'all' ||
+                    shareExitStage !== 'idle' ||
+                    isSendingOverNetwork
+                  }
+                  onClick={handleSendViaNetwork}
+                  className="h-9 px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-45 text-white text-xs font-semibold border-0 flex items-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{isSendingOverNetwork ? 'Отправка...' : 'Отправить по сети'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-[#E2E8F0]">
+              <NetworkRecipientPicker
+                sectionKey="queue"
+                selectedRecipientId={selectedRecipient?.id || ''}
+                selectedGroupFilter={selectedRecipient?.group || 'all'}
+                onSelect={(id, name, group) => setSelectedRecipient({ id, name, group })}
+                allowBroadcastAll={false}
+                disabled={shareExitStage !== 'idle' || isSendingOverNetwork}
+              />
+            </div>
           </div>
         )}
       </div>

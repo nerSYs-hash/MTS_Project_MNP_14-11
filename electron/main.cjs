@@ -21,70 +21,320 @@ if (process.platform === 'win32') {
 
 let mainWindow = null;
 
+const DEFAULT_URM_NETWORK_PATH =
+  '\\\\msk.mts.ru\\MSK\\User\\Folders\\Homes\\iivanov.ADMSK\\MSK_Stats';
+const LOCAL_TEST_URM_NETWORK_PATH = 'C:\\MTS_Test_Net';
+const MIN_VALID_ASAR_SIZE_BYTES = 64 * 1024;
+const ENABLE_TM_MODULE = false;
+
+function getExecutableDir() {
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    return process.env.PORTABLE_EXECUTABLE_DIR;
+  }
+  if (process.env.PORTABLE_EXECUTABLE_FILE) {
+    return path.dirname(process.env.PORTABLE_EXECUTABLE_FILE);
+  }
+  return path.dirname(process.execPath);
+}
+
+function compareSemver(a, b) {
+  const parse = (v) =>
+    String(v || '0.0.0')
+      .trim()
+      .replace(/^v/i, '')
+      .split('.')
+      .slice(0, 3)
+      .map((part) => parseInt(part, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) > (pb[i] || 0)) return 1;
+    if ((pa[i] || 0) < (pb[i] || 0)) return -1;
+  }
+  return 0;
+}
+
+function compareAsarMeta(candidate, baseline) {
+  if (!candidate) return -1;
+  if (!baseline) return 1;
+  const verCmp = compareSemver(candidate.version, baseline.version);
+  if (verCmp !== 0) return verCmp;
+
+  const candBt = Number(candidate.buildTime) || 0;
+  const baseBt = Number(baseline.buildTime) || 0;
+  if (candBt > 0 && baseBt > 0 && candBt !== baseBt) {
+    return candBt > baseBt ? 1 : -1;
+  }
+  if (candBt > 0 && baseBt === 0) return 1;
+  if (candBt === 0 && baseBt > 0) return -1;
+
+  const candMt = Number(candidate.mtimeMs) || 0;
+  const baseMt = Number(baseline.mtimeMs) || 0;
+  if (candMt > 0 && baseMt > 0 && Math.abs(candMt - baseMt) > 2000) {
+    return candMt > baseMt ? 1 : -1;
+  }
+  return 0;
+}
+
+function isValidAsarMagic(filePath) {
+  let fd = null;
+  try {
+    fd = origFs.openSync(filePath, 'r');
+    const header = Buffer.alloc(4);
+    const bytesRead = origFs.readSync(fd, header, 0, 4, 0);
+    return (
+      bytesRead === 4 &&
+      header[0] === 4 &&
+      header[1] === 0 &&
+      header[2] === 0 &&
+      header[3] === 0
+    );
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        origFs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function getBuiltInMeta() {
+  let version = '3.0.0';
+  let buildTime = 0;
+  try {
+    const pkgPath = path.join(__dirname, '../package.json');
+    if (fs.existsSync(pkgPath)) {
+      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+      if (pkg.version) version = String(pkg.version).trim();
+      if (pkg.buildTime) buildTime = Number(pkg.buildTime) || 0;
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    const manifestPath = path.join(__dirname, '../manifest.json');
+    if (fs.existsSync(manifestPath)) {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+      if (manifest.version) version = String(manifest.version).trim();
+      if (manifest.buildTime) buildTime = Number(manifest.buildTime) || buildTime;
+    }
+  } catch {
+    // ignore
+  }
+  return { version, buildTime, mtimeMs: 0 };
+}
+
+function inspectUpdateAsar(asarPath) {
+  try {
+    if (!asarPath || !origFs.existsSync(asarPath)) return null;
+    const stat = origFs.statSync(asarPath);
+    if (!stat.isFile() || stat.size < MIN_VALID_ASAR_SIZE_BYTES) return null;
+    if (!isValidAsarMagic(asarPath)) return null;
+
+    const nestedDistIndex = path.join(asarPath, 'dist', 'index.html');
+    const rootIndex = path.join(asarPath, 'index.html');
+    let entryPath = null;
+    if (fs.existsSync(nestedDistIndex)) {
+      const entryStat = fs.statSync(nestedDistIndex);
+      if (entryStat && entryStat.size > 0) {
+        entryPath = nestedDistIndex;
+      }
+    } else if (fs.existsSync(rootIndex)) {
+      const entryStat = fs.statSync(rootIndex);
+      if (entryStat && entryStat.size > 0) {
+        entryPath = rootIndex;
+      }
+    }
+    if (!entryPath) return null;
+
+    let version = '0.0.0';
+    let buildTime = 0;
+    try {
+      const pkgPath = path.join(asarPath, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf-8'));
+        if (pkg.version) version = String(pkg.version).trim();
+        if (pkg.buildTime) buildTime = Number(pkg.buildTime) || 0;
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const manifestPath = path.join(asarPath, 'manifest.json');
+      if (fs.existsSync(manifestPath)) {
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf-8'));
+        if (manifest.version) version = String(manifest.version).trim();
+        if (manifest.buildTime) buildTime = Number(manifest.buildTime) || buildTime;
+      }
+    } catch {
+      // ignore
+    }
+
+    return {
+      asarPath,
+      entryPath,
+      version,
+      buildTime,
+      size: stat.size,
+      mtimeMs: stat.mtimeMs || 0,
+      hasMainCjs: fs.existsSync(path.join(asarPath, 'electron', 'main.cjs')),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function getNetworkConfigFilePath(userDataDir) {
+  return path.join(userDataDir, 'urm_network_config.json');
+}
+
+function loadSavedNetworkFolderPath(userDataDir) {
+  try {
+    const cfgFile = getNetworkConfigFilePath(userDataDir);
+    if (origFs.existsSync(cfgFile)) {
+      const parsed = JSON.parse(origFs.readFileSync(cfgFile, 'utf-8'));
+      if (parsed && typeof parsed.networkFolderPath === 'string' && parsed.networkFolderPath.trim()) {
+        return parsed.networkFolderPath.trim();
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+function rememberNetworkFolderPath(folderPath) {
+  try {
+    const clean = String(folderPath || '').trim();
+    if (!clean) return;
+    const userDataDir = app.getPath('userData');
+    origFs.mkdirSync(userDataDir, { recursive: true });
+    origFs.writeFileSync(
+      getNetworkConfigFilePath(userDataDir),
+      JSON.stringify({ networkFolderPath: clean, updatedAt: Date.now() }, null, 2),
+      'utf-8'
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function resolveCandidateNetworkFolders(userDataDir) {
+  const saved = loadSavedNetworkFolderPath(userDataDir);
+  const candidates = [
+    saved,
+    DEFAULT_URM_NETWORK_PATH,
+    LOCAL_TEST_URM_NETWORK_PATH,
+  ].filter(Boolean);
+  return [...new Set(candidates)];
+}
+
+function resolveAppIconPath(fileName, activeUpdateAsar) {
+  const candidates = [];
+  if (activeUpdateAsar) {
+    candidates.push(path.join(activeUpdateAsar, fileName));
+    candidates.push(path.join(activeUpdateAsar, 'public', fileName));
+    candidates.push(path.join(activeUpdateAsar, 'dist', fileName));
+  }
+  candidates.push(path.join(__dirname, '../public', fileName));
+  candidates.push(path.join(__dirname, '../dist', fileName));
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c)) return c;
+    } catch {
+      // ignore
+    }
+  }
+  return path.join(__dirname, '../public', fileName);
+}
+
 /**
- * Автоматическое обновление через файл 'update.asar' рядом с .exe:
- * 1. При запуске проверяет наличие 'update.asar' / 'update.assar' / '2.x.x.asar' рядом с .exe
- * 2. Через original-fs проверяет, что файл валидный (> 500 КБ), копирует его в профиль УРМ
- * 3. Удаляет 'update.asar' рядом с .exe, чтобы пользователь видел, что обновление применилось
- * 4. Возвращает путь к актуальному index.html и activeUpdateAsar (для полного обновления включая main.cjs)
+ * Двухступенчатая система обновления через 'update.asar' для portable MTC_MNP.exe:
+ * 1. Автосинхронизация из сетевой папки УРМ (updates/update.asar и updates/version.json):
+ *    если сетевая версия новее локальной — копирует update.asar рядом с .exe (или в userData/updates при отсутствии прав записи).
+ * 2. Применение локального update.asar (рядом с .exe или в userData/updates):
+ *    если архив валиден и его версия >= встроенной в .exe, загружает интерфейс из update.asar;
+ *    при любой ошибке чтения безопасно откатывается на встроенный dist/index.html внутри .exe.
  */
 function resolveStartupIndexHtml() {
   const defaultIndexPath = path.join(__dirname, '../dist/index.html');
+  const builtInMeta = getBuiltInMeta();
+  const exeDir = getExecutableDir();
+
   if (global.__MTS_DELEGATED_MAIN__ && global.__MTS_ACTIVE_UPDATE_ASAR__) {
     const delegatedAsar = global.__MTS_ACTIVE_UPDATE_ASAR__;
-    const nested = path.join(delegatedAsar, 'dist', 'index.html');
-    const root = path.join(delegatedAsar, 'index.html');
+    const delegatedMeta = inspectUpdateAsar(delegatedAsar);
+    if (delegatedMeta && compareSemver(delegatedMeta.version, builtInMeta.version) >= 0) {
+      return {
+        indexPath: delegatedMeta.entryPath,
+        activeUpdateAsar: delegatedAsar,
+        justAppliedUpdate: Boolean(global.__MTS_JUST_APPLIED_UPDATE__),
+        builtVersion: builtInMeta.version,
+        activeVersion: delegatedMeta.version,
+        updateSource: global.__MTS_UPDATE_SOURCE__ || 'local',
+        exeDir,
+      };
+    }
     return {
-      indexPath: fs.existsSync(nested) ? nested : fs.existsSync(root) ? root : defaultIndexPath,
-      activeUpdateAsar: delegatedAsar,
-      justAppliedUpdate: Boolean(global.__MTS_JUST_APPLIED_UPDATE__),
+      indexPath: defaultIndexPath,
+      activeUpdateAsar: null,
+      justAppliedUpdate: false,
+      builtVersion: builtInMeta.version,
+      activeVersion: builtInMeta.version,
+      updateSource: 'builtin',
+      exeDir,
     };
   }
 
   let justAppliedUpdate = false;
+  let updateSource = 'builtin';
 
   try {
     const userDataDir = app.getPath('userData');
+    const userDataUpdatesDir = path.join(userDataDir, 'updates');
+    const userDataUpdateAsar = path.join(userDataUpdatesDir, 'update.asar');
+    const userDataActiveAsar = path.join(userDataUpdatesDir, 'active_update.asar');
+    const legacyActiveAsar = path.join(userDataDir, 'active_update.asar');
     const pointerFile = path.join(userDataDir, 'active_update_path.txt');
-    let activeUpdateAsar = path.join(userDataDir, 'active_update.asar');
 
+    let savedPointerAsar = legacyActiveAsar;
     if (origFs.existsSync(pointerFile)) {
       try {
         const savedPath = origFs.readFileSync(pointerFile, 'utf-8').trim();
         if (savedPath && origFs.existsSync(savedPath)) {
-          activeUpdateAsar = savedPath;
+          savedPointerAsar = savedPath;
         }
       } catch {
         // ignore
       }
     }
 
-    // Список папок, где может лежать .exe у оператора (Portable, обычная папка win-unpacked, resources, рабочая папка)
-    const rawDirs = [
-      process.env.PORTABLE_EXECUTABLE_DIR,
-      process.env.PORTABLE_EXECUTABLE_FILE
-        ? path.dirname(process.env.PORTABLE_EXECUTABLE_FILE)
-        : null,
-      path.dirname(process.execPath),
-      path.join(path.dirname(process.execPath), 'resources'),
-      process.cwd(),
-    ].filter(Boolean);
-    const searchDirs = [...new Set(rawDirs)];
+    const collectLocalCandidates = () => {
+      const paths = [];
+      const exeUpdatePath = path.join(exeDir, 'update.asar');
+      if (origFs.existsSync(exeUpdatePath)) {
+        paths.push(exeUpdatePath);
+      }
 
-    for (const dir of searchDirs) {
-      const isResourcesDir = path.basename(dir).toLowerCase() === 'resources';
-      let candidateUpdatePath = path.join(dir, 'update.asar');
-      if (!origFs.existsSync(candidateUpdatePath)) {
+      const rawDirs = [
+        exeDir,
+        path.dirname(process.execPath),
+      ].filter(Boolean);
+      for (const dir of [...new Set(rawDirs)]) {
         try {
+          const isResourcesDir = path.basename(dir).toLowerCase() === 'resources';
           const filesInDir = origFs.readdirSync(dir);
-          // Поддерживаем update.asar, 2.9.0.asar, переименованные браузером update (1).asar, опечатку update.assar,
-          // а также app.asar если пользователь положил его рядом с .exe (но НЕ сам resources/app.asar!)
-          const matchedAsar = filesInDir
+          const extra = filesInDir
             .filter(
               (f) =>
-                /^update.*\.ass?ar$/i.test(f) ||
-                /^\d+\.\d+\.\d+.*\.ass?ar$/i.test(f) ||
-                (!isResourcesDir && /^app(\s*\(\d+\))?\.ass?ar$/i.test(f))
+                f.toLowerCase() !== 'update.asar' &&
+                (/^update.*\.ass?ar$/i.test(f) ||
+                  /^\d+\.\d+\.\d+.*\.ass?ar$/i.test(f) ||
+                  (!isResourcesDir && /^app(\s*\(\d+\))?\.ass?ar$/i.test(f)))
             )
             .sort((a, b) => {
               try {
@@ -95,117 +345,219 @@ function resolveStartupIndexHtml() {
               } catch {
                 return 0;
               }
-            })[0];
-          if (matchedAsar) {
-            candidateUpdatePath = path.join(dir, matchedAsar);
-          }
+            })
+            .map((f) => path.join(dir, f));
+          paths.push(...extra);
         } catch {
           // ignore
         }
       }
-      if (origFs.existsSync(candidateUpdatePath)) {
-        const stats = origFs.statSync(candidateUpdatePath);
-        // Защита от пустых/неполных файлов (полный пакет интерфейса update.asar весит > 500 КБ)
-        if (stats.isFile() && stats.size > 500 * 1024) {
-          let targetDest = path.join(userDataDir, 'active_update.asar');
+
+      paths.push(userDataUpdateAsar, userDataActiveAsar, savedPointerAsar, legacyActiveAsar);
+      return [...new Set(paths)];
+    };
+
+    const findBestLocalMeta = () => {
+      let best = builtInMeta;
+      for (const p of collectLocalCandidates()) {
+        const meta = inspectUpdateAsar(p);
+        if (meta && compareAsarMeta(meta, best) > 0) {
+          best = meta;
+        }
+      }
+      return best;
+    };
+
+    // Ступень 1: Автосинхронизация из сетевой папки УРМ (updates/update.asar и/или updates/version.json)
+    try {
+      const currentBestLocal = findBestLocalMeta();
+      const networkRoots = resolveCandidateNetworkFolders(userDataDir);
+
+      for (const netRoot of networkRoots) {
+        if (!origFs.existsSync(netRoot)) continue;
+
+        const updatesSubdir = path.join(netRoot, 'updates');
+        const remoteVersionJsonPath = path.join(updatesSubdir, 'version.json');
+        const remoteUpdatesAsar = path.join(updatesSubdir, 'update.asar');
+        const remoteRootAsar = path.join(netRoot, 'update.asar');
+        const remoteAsarPath = origFs.existsSync(remoteUpdatesAsar)
+          ? remoteUpdatesAsar
+          : origFs.existsSync(remoteRootAsar)
+          ? remoteRootAsar
+          : null;
+
+        if (!remoteAsarPath) continue;
+
+        let shouldSyncFromNetwork = true;
+        if (origFs.existsSync(remoteVersionJsonPath)) {
           try {
-            if (origFs.existsSync(targetDest)) {
-              origFs.unlinkSync(targetDest);
+            const verObj = JSON.parse(origFs.readFileSync(remoteVersionJsonPath, 'utf-8'));
+            if (verObj && verObj.version) {
+              const jsonMeta = {
+                version: String(verObj.version).trim(),
+                buildTime: Number(verObj.buildTime) || 0,
+                mtimeMs: 0,
+              };
+              if (compareAsarMeta(jsonMeta, currentBestLocal) <= 0) {
+                shouldSyncFromNetwork = false;
+              }
             }
-            origFs.copyFileSync(candidateUpdatePath, targetDest);
           } catch {
-            // Если старый файл занят процессом Windows — сохраняем под новым именем без блокировки
-            targetDest = path.join(userDataDir, `active_update_${Date.now()}.asar`);
-            origFs.copyFileSync(candidateUpdatePath, targetDest);
+            // если version.json повреждён, проверяем сам update.asar
           }
+        }
 
-          activeUpdateAsar = targetDest;
-          justAppliedUpdate = true;
-          try {
-            origFs.writeFileSync(pointerFile, activeUpdateAsar, 'utf-8');
-          } catch {
-            // ignore
-          }
+        if (!shouldSyncFromNetwork) continue;
 
-          try {
-            origFs.unlinkSync(candidateUpdatePath);
-          } catch (unlinkErr) {
-            console.warn('Не удалось удалить исходный update.asar после копирования:', unlinkErr);
+        const remoteMeta = inspectUpdateAsar(remoteAsarPath);
+        if (!remoteMeta) continue;
+        if (compareAsarMeta(remoteMeta, currentBestLocal) <= 0) continue;
+
+        // Сетевая версия новее локальной — копируем update.asar рядом с .exe или в userData/updates
+        let copiedOk = false;
+        const exeTargetPath = path.join(exeDir, 'update.asar');
+        try {
+          const tmpExeTarget = path.join(exeDir, `update.tmp.${Date.now()}.asar`);
+          origFs.copyFileSync(remoteAsarPath, tmpExeTarget);
+          if (origFs.existsSync(exeTargetPath)) {
+            origFs.unlinkSync(exeTargetPath);
           }
+          origFs.renameSync(tmpExeTarget, exeTargetPath);
+          copiedOk = true;
+        } catch {
+          try {
+            origFs.mkdirSync(userDataUpdatesDir, { recursive: true });
+            const tmpUserTarget = path.join(userDataUpdatesDir, `update.tmp.${Date.now()}.asar`);
+            origFs.copyFileSync(remoteAsarPath, tmpUserTarget);
+            if (origFs.existsSync(userDataUpdateAsar)) {
+              origFs.unlinkSync(userDataUpdateAsar);
+            }
+            origFs.renameSync(tmpUserTarget, userDataUpdateAsar);
+            copiedOk = true;
+          } catch (copyErr) {
+            console.warn('Не удалось скопировать сетевой update.asar:', copyErr);
+          }
+        }
+
+        if (copiedOk) {
+          updateSource = 'network';
           break;
         }
       }
+    } catch (netErr) {
+      console.warn('Ошибка автосинхронизации update.asar из сетевой папки:', netErr);
     }
 
-    // Если в профиле установлено обновление active_update.asar (> 500 КБ),
-    // проверяем, не новее ли встроенный resources/app.asar (по buildTime в package.json или mtimeMs),
-    // чтобы замена resources/app.asar всегда имела приоритет и не откатывалась к старому update.asar
-    if (origFs.existsSync(activeUpdateAsar) && origFs.statSync(activeUpdateAsar).size > 500 * 1024) {
-      let useActiveUpdate = true;
-      if (!justAppliedUpdate) {
-        try {
-          let builtBuildTime = 0;
-          let activeBuildTime = 0;
-          const builtPkgPath = path.join(__dirname, '../package.json');
-          if (fs.existsSync(builtPkgPath)) {
-            const builtPkg = JSON.parse(fs.readFileSync(builtPkgPath, 'utf-8'));
-            builtBuildTime = Number(builtPkg.buildTime) || 0;
-          }
-          const activePkgPath = path.join(activeUpdateAsar, 'package.json');
-          if (fs.existsSync(activePkgPath)) {
-            const activePkg = JSON.parse(fs.readFileSync(activePkgPath, 'utf-8'));
-            activeBuildTime = Number(activePkg.buildTime) || 0;
-          }
+    // Ступень 2: Поиск и безопасное применение локального update.asar (>= встроенной версии)
+    let chosenCandidate = null;
+    for (const candidatePath of collectLocalCandidates()) {
+      const meta = inspectUpdateAsar(candidatePath);
+      if (!meta) continue;
+      const semverCmp = compareSemver(meta.version, builtInMeta.version);
+      if (semverCmp < 0) continue;
+      if (
+        semverCmp === 0 &&
+        builtInMeta.buildTime > 0 &&
+        meta.buildTime > 0 &&
+        meta.buildTime < builtInMeta.buildTime
+      ) {
+        continue;
+      }
 
-          if (builtBuildTime > 0 && (activeBuildTime === 0 || builtBuildTime >= activeBuildTime)) {
-            useActiveUpdate = false;
-          } else {
-            const builtAppAsar = process.resourcesPath
-              ? path.join(process.resourcesPath, 'app.asar')
-              : null;
-            if (builtAppAsar && origFs.existsSync(builtAppAsar)) {
-              const builtStat = origFs.statSync(builtAppAsar);
-              const activeStat = origFs.statSync(activeUpdateAsar);
-              if (builtStat.mtimeMs > activeStat.mtimeMs + 2000) {
-                useActiveUpdate = false;
+      if (!chosenCandidate || compareAsarMeta(meta, chosenCandidate) > 0) {
+        chosenCandidate = meta;
+      }
+    }
+
+    if (chosenCandidate) {
+      let runtimeAsarPath = chosenCandidate.asarPath;
+      const isAlreadyCachedActive =
+        path.resolve(chosenCandidate.asarPath) === path.resolve(userDataActiveAsar) ||
+        path.resolve(chosenCandidate.asarPath) === path.resolve(savedPointerAsar) ||
+        path.resolve(chosenCandidate.asarPath) === path.resolve(legacyActiveAsar);
+
+      if (!isAlreadyCachedActive) {
+        const existingActiveMeta = inspectUpdateAsar(userDataActiveAsar);
+        const alreadySameCached =
+          existingActiveMeta &&
+          existingActiveMeta.size === chosenCandidate.size &&
+          existingActiveMeta.version === chosenCandidate.version &&
+          existingActiveMeta.buildTime === chosenCandidate.buildTime;
+
+        if (alreadySameCached) {
+          runtimeAsarPath = userDataActiveAsar;
+        } else {
+          try {
+            origFs.mkdirSync(userDataUpdatesDir, { recursive: true });
+            let targetDest = userDataActiveAsar;
+            try {
+              if (origFs.existsSync(targetDest)) {
+                origFs.unlinkSync(targetDest);
               }
+              origFs.copyFileSync(chosenCandidate.asarPath, targetDest);
+            } catch {
+              targetDest = path.join(userDataUpdatesDir, `active_update_${Date.now()}.asar`);
+              origFs.copyFileSync(chosenCandidate.asarPath, targetDest);
             }
+            runtimeAsarPath = targetDest;
+            justAppliedUpdate = true;
+            if (updateSource === 'builtin') {
+              updateSource = 'local';
+            }
+            try {
+              origFs.writeFileSync(pointerFile, runtimeAsarPath, 'utf-8');
+            } catch {
+              // ignore
+            }
+          } catch {
+            runtimeAsarPath = chosenCandidate.asarPath;
           }
-        } catch {
-          // ignore version comparison error
         }
+      } else if (updateSource === 'builtin') {
+        updateSource = 'local';
       }
 
-      if (!useActiveUpdate) {
-        try {
-          if (origFs.existsSync(pointerFile)) origFs.unlinkSync(pointerFile);
-          if (origFs.existsSync(activeUpdateAsar)) origFs.unlinkSync(activeUpdateAsar);
-        } catch {
-          // ignore cleanup lock
-        }
-      } else {
-        const nestedDistIndex = path.join(activeUpdateAsar, 'dist', 'index.html');
-        const rootDistIndex = path.join(activeUpdateAsar, 'index.html');
-
-        if (fs.existsSync(nestedDistIndex)) {
-          return { indexPath: nestedDistIndex, activeUpdateAsar, justAppliedUpdate };
-        }
-        if (fs.existsSync(rootDistIndex)) {
-          return { indexPath: rootDistIndex, activeUpdateAsar, justAppliedUpdate };
-        }
+      const verifiedRuntimeMeta = inspectUpdateAsar(runtimeAsarPath);
+      if (verifiedRuntimeMeta) {
+        return {
+          indexPath: verifiedRuntimeMeta.entryPath,
+          activeUpdateAsar: runtimeAsarPath,
+          justAppliedUpdate,
+          builtVersion: builtInMeta.version,
+          activeVersion: verifiedRuntimeMeta.version,
+          updateSource,
+          exeDir,
+        };
       }
+    }
+
+    // Если встроенная версия новее старых кешей — очищаем устаревший кеш active_update.asar
+    try {
+      if (origFs.existsSync(pointerFile)) origFs.unlinkSync(pointerFile);
+      if (origFs.existsSync(userDataActiveAsar)) origFs.unlinkSync(userDataActiveAsar);
+      if (origFs.existsSync(legacyActiveAsar)) origFs.unlinkSync(legacyActiveAsar);
+    } catch {
+      // ignore cleanup lock
     }
   } catch (err) {
     console.warn('Ошибка при проверке автоматического обновления update.asar:', err);
   }
 
-  return { indexPath: defaultIndexPath, activeUpdateAsar: null, justAppliedUpdate: false };
+  return {
+    indexPath: defaultIndexPath,
+    activeUpdateAsar: null,
+    justAppliedUpdate: false,
+    builtVersion: builtInMeta.version,
+    activeVersion: builtInMeta.version,
+    updateSource: 'builtin',
+    exeDir,
+  };
 }
 
 const startupResolution = resolveStartupIndexHtml();
 
 // Полное самообновление ядра Electron через update.asar:
-// если active_update.asar новее встроенного app.asar и содержит свой electron/main.cjs — передаём управление ему!
+// если update.asar новее/валиден и содержит свой electron/main.cjs — передаём управление ему!
 if (!global.__MTS_DELEGATED_MAIN__ && startupResolution.activeUpdateAsar) {
   const updatedMainCjs = path.join(startupResolution.activeUpdateAsar, 'electron', 'main.cjs');
   if (fs.existsSync(updatedMainCjs) && path.resolve(updatedMainCjs) !== path.resolve(__filename)) {
@@ -213,10 +565,12 @@ if (!global.__MTS_DELEGATED_MAIN__ && startupResolution.activeUpdateAsar) {
       global.__MTS_DELEGATED_MAIN__ = true;
       global.__MTS_ACTIVE_UPDATE_ASAR__ = startupResolution.activeUpdateAsar;
       global.__MTS_JUST_APPLIED_UPDATE__ = startupResolution.justAppliedUpdate;
+      global.__MTS_UPDATE_SOURCE__ = startupResolution.updateSource;
       require(updatedMainCjs);
       return;
     } catch (delegateErr) {
       global.__MTS_DELEGATED_MAIN__ = false;
+      global.__MTS_ACTIVE_UPDATE_ASAR__ = null;
       console.warn('Не удалось запустить main.cjs из update.asar, работаем на встроенном ядре:', delegateErr);
     }
   }
@@ -225,16 +579,8 @@ if (!global.__MTS_DELEGATED_MAIN__ && startupResolution.activeUpdateAsar) {
 function createWindow() {
   const { indexPath: targetIndexPath, activeUpdateAsar, justAppliedUpdate } = startupResolution;
 
-  let windowIconPath = process.platform === 'win32'
-    ? path.join(__dirname, '../public/favicon.ico')
-    : path.join(__dirname, '../public/pwa-512x512.png');
-
-  if (activeUpdateAsar) {
-    const candidateIco = path.join(activeUpdateAsar, process.platform === 'win32' ? 'favicon.ico' : 'pwa-512x512.png');
-    if (fs.existsSync(candidateIco)) {
-      windowIconPath = candidateIco;
-    }
-  }
+  const iconFileName = process.platform === 'win32' ? 'favicon.ico' : 'pwa-512x512.png';
+  const windowIconPath = resolveAppIconPath(iconFileName, activeUpdateAsar);
 
   const preloadPath = getOverlayPreloadPath();
 
@@ -243,7 +589,7 @@ function createWindow() {
     height: 820,
     minWidth: 980,
     minHeight: 640,
-    title: 'МТС_MNP_2.9.0',
+    title: 'МТС_MNP_3.0.0',
     icon: windowIconPath,
     backgroundColor: '#F4F5F7',
     webPreferences: {
@@ -257,6 +603,9 @@ function createWindow() {
 
   // Внешние http/https ссылки открываем в браузере, а внутренние about:blank окна виджетов — без рамки поверх всех окон
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (!ENABLE_TM_MODULE && url && /detachedWidget=tm|tm_scripts|tmWorkspace|\/tm(?:\?|#|$)/i.test(url)) {
+      return { action: 'deny' };
+    }
     if (!url || url === 'about:blank') {
       return {
         action: 'allow',
@@ -311,7 +660,7 @@ ipcMain.on('show-notification', (event, { title, body }) => {
       const notif = new ElectronNotification({
         title: title || 'МТС MNP | Требуется звонок',
         body: body || '',
-        icon: path.join(__dirname, '../public/pwa-192x192.png'),
+        icon: resolveAppIconPath('pwa-192x192.png', startupResolution.activeUpdateAsar),
         urgency: 'critical',
       });
       notif.on('click', () => {
@@ -343,6 +692,138 @@ ipcMain.handle('urm-get-os-user', async () => {
   }
 });
 
+ipcMain.handle('urm-set-network-path', async (_event, { folderPath }) => {
+  try {
+    const clean = String(folderPath || '').trim();
+    if (!clean) {
+      return { ok: false, error: 'Путь пуст' };
+    }
+    rememberNetworkFolderPath(clean);
+    return { ok: true, folderPath: clean };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle('urm-publish-update', async (_event, { folderPath, base64Data, version, buildTime }) => {
+  try {
+    const userDataDir = app.getPath('userData');
+    const cleanFolder = String(
+      folderPath || loadSavedNetworkFolderPath(userDataDir) || DEFAULT_URM_NETWORK_PATH
+    ).trim();
+
+    if (!cleanFolder) {
+      return { ok: false, error: 'Не указан путь к сетевой папке' };
+    }
+    if (!origFs.existsSync(cleanFolder)) {
+      return { ok: false, error: `Сетевая папка недоступна или не найдена: ${cleanFolder}` };
+    }
+
+    rememberNetworkFolderPath(cleanFolder);
+
+    let asarBuffer = null;
+    if (typeof base64Data === 'string' && base64Data.length > 0) {
+      asarBuffer = Buffer.from(base64Data, 'base64');
+    } else {
+      const exeDir = getExecutableDir();
+      const candidateFiles = [
+        path.join(exeDir, 'update.asar'),
+        startupResolution.activeUpdateAsar,
+        path.join(userDataDir, 'updates', 'update.asar'),
+        path.join(__dirname, '../public/update.asar'),
+        path.join(__dirname, '../dist/update.asar'),
+        process.resourcesPath ? path.join(process.resourcesPath, 'app.asar') : null,
+      ].filter(Boolean);
+
+      for (const candidate of candidateFiles) {
+        try {
+          if (origFs.existsSync(candidate)) {
+            const st = origFs.statSync(candidate);
+            if (st.isFile() && st.size > MIN_VALID_ASAR_SIZE_BYTES && isValidAsarMagic(candidate)) {
+              asarBuffer = origFs.readFileSync(candidate);
+              break;
+            }
+          }
+        } catch {
+          // try next candidate
+        }
+      }
+    }
+
+    if (
+      !asarBuffer ||
+      asarBuffer.length < MIN_VALID_ASAR_SIZE_BYTES ||
+      asarBuffer[0] !== 4 ||
+      asarBuffer[1] !== 0 ||
+      asarBuffer[2] !== 0 ||
+      asarBuffer[3] !== 0
+    ) {
+      return {
+        ok: false,
+        error: 'Не найден корректный бинарный файл update.asar для публикации',
+      };
+    }
+
+    const updatesDir = path.join(cleanFolder, 'updates');
+    origFs.mkdirSync(updatesDir, { recursive: true });
+
+    const targetAsarPath = path.join(updatesDir, 'update.asar');
+    const tmpPath = path.join(updatesDir, `update.tmp.${Date.now()}.asar`);
+    try {
+      origFs.writeFileSync(tmpPath, asarBuffer);
+      if (origFs.existsSync(targetAsarPath)) {
+        origFs.unlinkSync(targetAsarPath);
+      }
+      origFs.renameSync(tmpPath, targetAsarPath);
+    } catch {
+      try {
+        if (origFs.existsSync(tmpPath)) origFs.unlinkSync(tmpPath);
+      } catch {
+        // ignore
+      }
+      origFs.writeFileSync(targetAsarPath, asarBuffer);
+    }
+
+    const builtMeta = getBuiltInMeta();
+    const publishedMeta = inspectUpdateAsar(targetAsarPath);
+    const effectiveVersion =
+      (publishedMeta && publishedMeta.version && publishedMeta.version !== '0.0.0'
+        ? publishedMeta.version
+        : null) ||
+      String(version || builtMeta.version || '3.0.0').trim();
+    const effectiveBuildTime =
+      (publishedMeta && publishedMeta.buildTime) ||
+      Number(buildTime) ||
+      Date.now();
+
+    const versionJsonPath = path.join(updatesDir, 'version.json');
+    origFs.writeFileSync(
+      versionJsonPath,
+      JSON.stringify(
+        {
+          version: effectiveVersion,
+          buildTime: effectiveBuildTime,
+          sizeBytes: asarBuffer.length,
+          updatedAt: Date.now(),
+        },
+        null,
+        2
+      ),
+      'utf-8'
+    );
+
+    return {
+      ok: true,
+      targetPath: targetAsarPath,
+      versionPath: versionJsonPath,
+      sizeBytes: asarBuffer.length,
+      version: effectiveVersion,
+    };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+});
+
 ipcMain.handle('urm-sync-write', async (_event, { folderPath, fileName, content }) => {
   try {
     if (!folderPath || typeof folderPath !== 'string') {
@@ -353,6 +834,7 @@ ipcMain.handle('urm-sync-write', async (_event, { folderPath, fileName, content 
     if (!origFs.existsSync(cleanFolder)) {
       return { ok: false, error: `Папка недоступна или не найдена: ${cleanFolder}` };
     }
+    rememberNetworkFolderPath(cleanFolder);
     const targetFile = path.join(cleanFolder, safeFileName);
     origFs.writeFileSync(targetFile, String(content || ''), 'utf-8');
     return { ok: true, filePath: targetFile, timestamp: Date.now() };
@@ -370,10 +852,12 @@ ipcMain.handle('urm-sync-read-all', async (_event, { folderPath }) => {
     if (!origFs.existsSync(cleanFolder)) {
       return { ok: false, error: `Папка недоступна или не найдена: ${cleanFolder}`, files: [] };
     }
+    rememberNetworkFolderPath(cleanFolder);
     const entries = origFs.readdirSync(cleanFolder);
-    const statFiles = entries.filter(
-      (f) => f.endsWith('.mtsstat') || (f.startsWith('stat_') && f.endsWith('.json'))
-    );
+    const statFiles = entries.filter((f) => {
+      const lower = String(f).toLowerCase();
+      return lower.endsWith('.mtsstat') || (f.startsWith('stat_') && lower.endsWith('.json'));
+    });
     const results = [];
     for (const fName of statFiles) {
       try {
@@ -383,6 +867,7 @@ ipcMain.handle('urm-sync-read-all', async (_event, { folderPath }) => {
           const text = origFs.readFileSync(fullPath, 'utf-8');
           results.push({
             fileName: fName,
+            name: fName,
             content: text,
             mtimeMs: stat.mtimeMs || Date.now(),
           });
@@ -394,6 +879,40 @@ ipcMain.handle('urm-sync-read-all', async (_event, { folderPath }) => {
     return { ok: true, files: results, timestamp: Date.now() };
   } catch (err) {
     return { ok: false, error: err && err.message ? err.message : String(err), files: [] };
+  }
+});
+
+ipcMain.handle('urm-sync-delete', async (_event, { folderPath, fileName }) => {
+  try {
+    if (!folderPath || typeof folderPath !== 'string') {
+      return { ok: false, error: 'Не указан путь к сетевой папке' };
+    }
+    if (!fileName || typeof fileName !== 'string') {
+      return { ok: false, error: 'Не указано имя файла для удаления' };
+    }
+    const cleanFolder = path.resolve(folderPath.trim());
+    if (!origFs.existsSync(cleanFolder)) {
+      return { ok: false, error: `Папка недоступна или не найдена: ${cleanFolder}` };
+    }
+    rememberNetworkFolderPath(cleanFolder);
+    const baseName = path.basename(fileName.trim());
+    const safeFileName = baseName.replace(/[^a-zA-Z0-9а-яА-ЯёЁ_.-]/g, '_');
+    if (!safeFileName || safeFileName === '.' || safeFileName === '..') {
+      return { ok: false, error: 'Недопустимое имя файла' };
+    }
+    const targetFile = path.resolve(cleanFolder, safeFileName);
+    if (!targetFile.startsWith(cleanFolder + path.sep)) {
+      return { ok: false, error: 'Доступ запрещён' };
+    }
+    if (origFs.existsSync(targetFile)) {
+      const stat = origFs.statSync(targetFile);
+      if (stat.isFile()) {
+        origFs.unlinkSync(targetFile);
+      }
+    }
+    return { ok: true, fileName: safeFileName, timestamp: Date.now() };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
   }
 });
 
@@ -2369,15 +2888,34 @@ ipcMain.on('competitors-overlay-action', (event, payload) => {
   }
 });
 
+ipcMain.handle('tm-sync-window', async () => {
+  if (!ENABLE_TM_MODULE) {
+    return { ok: false, disabled: true };
+  }
+  return { ok: true };
+});
+
+ipcMain.on('tm-overlay-action', () => {
+  if (!ENABLE_TM_MODULE) return;
+});
+
 ipcMain.handle('get-shell-info', async () => {
   const resPath = process.resourcesPath || '';
   return {
     execPath: process.execPath,
+    exeDir: startupResolution.exeDir || getExecutableDir(),
     resourcesPath: resPath,
     appAsarPath: resPath ? path.join(resPath, 'app.asar') : '',
     activeUpdateAsar: startupResolution.activeUpdateAsar || null,
+    builtVersion: startupResolution.builtVersion || '3.0.0',
+    activeVersion: startupResolution.activeVersion || startupResolution.builtVersion || '3.0.0',
+    updateSource: startupResolution.updateSource || 'builtin',
+    isPortable: Boolean(
+      process.env.PORTABLE_EXECUTABLE_DIR || process.env.PORTABLE_EXECUTABLE_FILE
+    ),
     hasExternalOverlays: true,
-    buildTag: '2.9.0-frameless',
+    tmModuleEnabled: ENABLE_TM_MODULE,
+    buildTag: `${startupResolution.activeVersion || '3.0.0'}-portable`,
   };
 });
 

@@ -1,23 +1,26 @@
 import React from 'react';
-import { X, Check } from 'lucide-react';
+import { X, ArrowRight } from 'lucide-react';
 import { CURRENT_APP_VERSION, CURRENT_RELEASE_DATE } from '../utils/updateManager';
 
 interface PostUpdateBannerProps {
   isOpen: boolean;
   onDismiss: () => void;
+  onOpenShowcase?: () => void;
 }
 
 const RELEASE_SUMMARY: string[] = [
-  'Интерактивная Жемчужина с каплями быстрого доступа у края рабочего окна',
-  'Модуль «Калька» во второй капле: прозрачные функциональные зоны для сигналов «Звонки», «Сохранение» и «Таймер»',
-  'Прямоугольный «Таймер Ready» в третьей капле: формат ЧЧ:ММ:СС, избранное время и управление с кальки',
-  'Компактный рабочий режим таймера: автоматическое сворачивание до времени и двух кнопок управления',
-  'Настройка полного отключения анимации Жемчужины в параметрах приложения',
+  'Единые роли: Руководитель Группы, Ведущий специалист и Эксперт с автопривязкой подгруппы',
+  'Обмен карточками клиентов и условиями конкурентов напрямую по локальной сети',
+  'Статистика группы с порогами «Штат / Стажёры» и ночным антифродом с 00:00 до 07:00 МСК',
+  'Условия конкурентов: боковая панель, выносное окно поверх программ и пересылка коллегам',
+  'Умная «Капля» с автосворачиванием и настройкой анимации (Автоцикл, Орбиты, Откл)',
+  'Выносные «Калька» и «Таймер Ready» поверх любых рабочих окон УРМ',
 ];
 
 export const PostUpdateBanner: React.FC<PostUpdateBannerProps> = ({
   isOpen,
   onDismiss,
+  onOpenShowcase,
 }) => {
   if (!isOpen) return null;
 
@@ -35,15 +38,19 @@ export const PostUpdateBanner: React.FC<PostUpdateBannerProps> = ({
         {/* Шапка окна */}
         <div className="flex items-start justify-between gap-3">
           <div>
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[11px] font-bold mb-1.5">
-              <Check className="w-3 h-3 stroke-[2.5]" />
-              <span>Обновлено • v{CURRENT_APP_VERSION}</span>
+            <div className="inline-flex items-center gap-2 mb-1.5">
+              <span className="bg-[#E30613] text-white text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full">
+                BETA
+              </span>
+              <span className="text-xs font-semibold text-[#626C77] tabular-nums">
+                обновление v{CURRENT_APP_VERSION}
+              </span>
             </div>
             <h2 className="text-lg font-bold text-[#1D2023] font-mts-extended leading-snug">
-              Что нового в обновлении
+              Единая сеть и роли
             </h2>
             <p className="text-xs text-[#626C77] mt-0.5">
-              Краткая сводка изменений от {CURRENT_RELEASE_DATE}
+              Сводка изменений от {CURRENT_RELEASE_DATE}
             </p>
           </div>
 
@@ -61,20 +68,34 @@ export const PostUpdateBanner: React.FC<PostUpdateBannerProps> = ({
         <ul className="space-y-2.5 py-2 border-y border-[#F1F3F5]">
           {RELEASE_SUMMARY.map((point) => (
             <li key={point} className="flex items-start gap-2.5 text-xs text-[#1D2023] leading-relaxed">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#FF0023] mt-1.5 shrink-0" />
+              <span className="w-1.5 h-1.5 rounded-full bg-[#E30613] mt-1.5 shrink-0" />
               <span>{point}</span>
             </li>
           ))}
         </ul>
 
-        {/* Кнопка Закрыть */}
-        <button
-          type="button"
-          onClick={onDismiss}
-          className="w-full h-10 rounded-full bg-[#1D2023] hover:bg-[#2F3338] active:scale-[0.99] text-white text-xs font-bold uppercase tracking-wider transition-all cursor-pointer"
-        >
-          Закрыть
-        </button>
+        {/* Кнопки действий */}
+        <div className="flex items-center gap-2.5">
+          {onOpenShowcase && (
+            <button
+              type="button"
+              onClick={onOpenShowcase}
+              className="flex-1 h-10 rounded-full bg-[#E30613] hover:bg-[#C90510] active:scale-[0.99] text-white text-xs font-bold uppercase tracking-wider transition-all cursor-pointer flex items-center justify-center gap-1.5"
+            >
+              <span>Обзор обновления</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onDismiss}
+            className={`${
+              onOpenShowcase ? 'px-5 bg-[#F4F5F7] hover:bg-[#E4E7EC] text-[#1D2023]' : 'w-full bg-[#1D2023] hover:bg-[#2F3338] text-white'
+            } h-10 rounded-full text-xs font-bold uppercase tracking-wider transition-all cursor-pointer active:scale-[0.99]`}
+          >
+            Закрыть
+          </button>
+        </div>
       </div>
     </div>
   );

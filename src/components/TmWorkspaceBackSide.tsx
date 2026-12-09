@@ -1,21 +1,32 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import { Plus, Trash2, Share2, ChevronDown, Check, X, Pencil } from 'lucide-react';
-import { SupervisorAccount, loadAccounts } from './SupervisorAccessModal';
+import { Plus, Trash2, Share2, X, Pencil } from 'lucide-react';
+import { SupervisorAccount } from './SupervisorAccessModal';
 import {
-  UrmEmployeeStatPackage,
   loadUrmSyncConfig,
-  fetchAllDepartmentStatsFromUrmFolder,
+  getDirectoryHandleFromIdb,
+  resolveAccountRole,
+  isSupervisorRole,
 } from '../utils/urmStatSync';
+import { NetworkRecipientPicker } from './NetworkRecipientPicker';
+
+interface TmRecipientSelection {
+  id: string;
+  name: string;
+  group: string;
+}
 
 export interface TmWorkspaceBackSideProps {
   isFlippedActive: boolean;
   onFlipBackToMnp: () => void;
   activeAccount: SupervisorAccount | null;
+  isSupervisorReader?: boolean;
 }
 
 export interface ScriptSkeletonItem {
   id: string;
   title: string;
+  content: string;
+  updatedAt?: number;
   sharedFrom?: string;
 }
 
@@ -23,6 +34,7 @@ interface SharedScriptNetworkPacket {
   packetId: string;
   scriptId: string;
   title: string;
+  content: string;
   senderName: string;
   targetGroup: string; // 'all' или название подгруппы (РГ/ВС)
   targetOperatorId: string; // 'all' или ID/имя сотрудника
@@ -33,115 +45,18 @@ interface SharedScriptNetworkPacket {
 const STORAGE_TM_SCRIPTS_KEY = 'mts_tm_skeleton_scripts_v1';
 const STORAGE_TM_SHARED_FEED_KEY = 'mts_tm_shared_scripts_feed_v1';
 const STORAGE_TM_PROCESSED_PACKETS_KEY = 'mts_tm_processed_script_packets_v1';
-const NETWORK_SHARED_SCRIPTS_FILENAME = 'tm_shared_scripts_v1.json';
+const NETWORK_SHARED_SCRIPT_PREFIX = 'stat_tm_share_';
+const NETWORK_SHARED_SCRIPT_EXT = '.mtsstat';
+const TRANSIT_PACKET_TTL_MS = 24 * 60 * 60 * 1000;
 
 const INITIAL_SKELETON_SCRIPTS: ScriptSkeletonItem[] = [
-  { id: 'script-1', title: 'Скрипт 1' },
-  { id: 'script-2', title: 'Скрипт 2' },
-  { id: 'script-3', title: 'Скрипт 3' },
-  { id: 'script-4', title: 'Скрипт 4' },
-  { id: 'script-5', title: 'Скрипт 5' },
+  { id: 'script-1', title: 'Скрипт 1', content: '' },
+  { id: 'script-2', title: 'Скрипт 2', content: '' },
+  { id: 'script-3', title: 'Скрипт 3', content: '' },
+  { id: 'script-4', title: 'Скрипт 4', content: '' },
+  { id: 'script-5', title: 'Скрипт 5', content: '' },
 ];
 
-interface BuiltinEmployeeEntry {
-  operatorId: string;
-  operatorName: string;
-  groupLeaderName: string;
-}
-
-// Эталонный перечень подгрупп и сотрудников (идентично «Статистика группы -> Фильтры»)
-const BUILTIN_SAMPLE_EMPLOYEES: BuiltinEmployeeEntry[] = [
-  { operatorId: 'usmanova', operatorName: 'Усманова Лилия Ахтямовна', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'aliullin', operatorName: 'Алиуллин Рустам Ильнарович', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'bespalova', operatorName: 'Беспалова Вера Александровна', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'navlyutova', operatorName: 'Навлютова Алсу Ахтямовна', groupLeaderName: 'Попова Оксана' },
-  { operatorId: 'polyanskaya', operatorName: 'Полянская Полина Алексеевна', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'chadaev', operatorName: 'Чадаев Александр Владимирович', groupLeaderName: 'Попова Оксана' },
-  { operatorId: 'dankin', operatorName: 'Данькин Алексей Евгеньевич', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'sidorov', operatorName: 'Сидоров Сергей Александрович', groupLeaderName: 'Попова Оксана' },
-  { operatorId: 'desyatnikova', operatorName: 'Десятникова Вера Викторовна', groupLeaderName: 'Попова Оксана' },
-  { operatorId: 'klimenko', operatorName: 'Клименко Кирилл Игоревич', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'arhireev', operatorName: 'Архиреев Станислав Власович', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'dobychina', operatorName: 'Добычина Надежда Анатольевна', groupLeaderName: 'Попова Оксана' },
-  { operatorId: 'polkanov', operatorName: 'Полканов Анатолий Николаевич', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'bakunov', operatorName: 'Бакунов Дмитрий Алексеевич', groupLeaderName: 'Попова Оксана' },
-  { operatorId: 'novotorzhentsev', operatorName: 'Новоторженцев Даниил Сергеевич', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'sankovskaya', operatorName: 'Санковская Олеся Сергеевна', groupLeaderName: 'Попова Оксана' },
-  { operatorId: 'vahitova', operatorName: 'Вахитова Эльмира Минивалиевна', groupLeaderName: 'Тарантина Ирина' },
-  { operatorId: 'antonova', operatorName: 'Антонова Екатерина Львовна', groupLeaderName: 'Попова Оксана' },
-];
-
-// Кастомный выпадающий список МТС (идентично «Статистика группы -> Фильтры»)
-const MtsDropdownSelect: React.FC<{
-  value: string;
-  options: { value: string; label: string }[];
-  onChange: (nextValue: string) => void;
-  ariaLabel?: string;
-}> = ({ value, options, onChange, ariaLabel }) => {
-  const [isOpen, setIsOpen] = useState(false);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!isOpen) return;
-    const handleOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setIsOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
-  }, [isOpen]);
-
-  const activeOption = options.find((o) => o.value === value) || options[0];
-
-  return (
-    <div ref={containerRef} className="relative w-full font-mts-compact">
-      <button
-        type="button"
-        aria-label={ariaLabel}
-        onClick={() => setIsOpen((prev) => !prev)}
-        className={`w-full h-10 px-3.5 rounded-xl bg-white hover:bg-[#F2F3F7] border text-xs font-semibold text-[#1D2023] flex items-center justify-between gap-2.5 transition-all cursor-pointer focus:outline-none ${
-          isOpen
-            ? 'border-[#0077FF] ring-1 ring-[#0077FF]/30 bg-white'
-            : 'border-[#D5D8DD] focus:border-[#0077FF] focus:ring-1 focus:ring-[#0077FF]/30'
-        }`}
-      >
-        <span className="truncate">{activeOption ? activeOption.label : ''}</span>
-        <ChevronDown
-          className={`w-3.5 h-3.5 text-[#626C77] shrink-0 transition-transform duration-150 ${
-            isOpen ? 'rotate-180 text-[#1D2023]' : ''
-          }`}
-        />
-      </button>
-
-      {isOpen && (
-        <div className="absolute left-0 top-full mt-1.5 z-50 w-full min-w-[200px] max-h-60 overflow-y-auto bg-white rounded-2xl border border-[#EBECEF] shadow-xl p-1.5 space-y-0.5 animate-in fade-in zoom-in-95 duration-150">
-          {options.map((opt) => {
-            const isSelected = opt.value === value;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                onClick={() => {
-                  onChange(opt.value);
-                  setIsOpen(false);
-                }}
-                className={`w-full px-3 py-2 rounded-xl text-left text-xs transition-colors flex items-center justify-between gap-2 cursor-pointer ${
-                  isSelected
-                    ? 'bg-[#F2F3F7] text-[#1D2023] font-bold'
-                    : 'text-[#1D2023] font-medium hover:bg-[#F8F9FB]'
-                }`}
-              >
-                <span className="truncate">{opt.label}</span>
-                {isSelected && <Check className="w-3.5 h-3.5 text-[#1D2023] shrink-0" />}
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-};
 
 function loadSavedScripts(): ScriptSkeletonItem[] {
   try {
@@ -149,7 +64,13 @@ function loadSavedScripts(): ScriptSkeletonItem[] {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        return parsed;
+        return parsed.map((item) => ({
+          id: typeof item?.id === 'string' && item.id ? item.id : `script-${Date.now()}`,
+          title: typeof item?.title === 'string' ? item.title : 'Без названия',
+          content: typeof item?.content === 'string' ? item.content : '',
+          updatedAt: typeof item?.updatedAt === 'number' ? item.updatedAt : undefined,
+          sharedFrom: typeof item?.sharedFrom === 'string' ? item.sharedFrom : undefined,
+        }));
       }
     }
   } catch {
@@ -195,6 +116,7 @@ function dispatchScriptSharedToast(params: {
   senderName: string;
   targetDescription: string;
   isIncoming: boolean;
+  isUpdate?: boolean;
 }) {
   if (typeof window === 'undefined') return;
   window.setTimeout(() => {
@@ -202,11 +124,13 @@ function dispatchScriptSharedToast(params: {
       new CustomEvent('mts-inapp-toast', {
         detail: {
           id: `tm_script_share_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          kind: 'share_imported',
+          kind: params.isIncoming ? 'tm_scripts_sync' : 'info',
           phone: `«${params.scriptTitle}»`,
           badgeText: 'Скрипты ТМ',
           title: params.isIncoming
-            ? 'Новый скрипт добавлен в список скриптов'
+            ? params.isUpdate
+              ? 'Обновлён скрипт'
+              : 'Новый скрипт добавлен'
             : 'Скрипт отправлен в локальную сеть',
           subtitle: `От: ${params.senderName} → ${params.targetDescription}`,
           timestamp: Date.now(),
@@ -214,6 +138,13 @@ function dispatchScriptSharedToast(params: {
       })
     );
   }, 0);
+}
+
+interface ElectronNetFileItem {
+  fileName?: string;
+  name?: string;
+  content: string;
+  mtimeMs?: number;
 }
 
 interface ElectronNetBridge {
@@ -224,7 +155,11 @@ interface ElectronNetBridge {
   ) => Promise<{ ok: boolean; error?: string }>;
   urmSyncReadAll?: (
     folderPath: string
-  ) => Promise<{ ok: boolean; files?: { name: string; content: string }[]; error?: string }>;
+  ) => Promise<{ ok: boolean; files?: ElectronNetFileItem[]; error?: string }>;
+  urmSyncDelete?: (
+    folderPath: string,
+    fileName: string
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 function getElectronNetBridge(): ElectronNetBridge | undefined {
@@ -232,9 +167,44 @@ function getElectronNetBridge(): ElectronNetBridge | undefined {
   return (window as unknown as { electronAPI?: ElectronNetBridge }).electronAPI;
 }
 
+async function ensureFolderPermission(
+  handle: FileSystemDirectoryHandle,
+  mode: 'read' | 'readwrite',
+  allowPrompt: boolean
+): Promise<boolean> {
+  try {
+    const h = handle as unknown as {
+      queryPermission?: (opts: { mode: string }) => Promise<string>;
+      requestPermission?: (opts: { mode: string }) => Promise<string>;
+    };
+    if (typeof h.queryPermission === 'function') {
+      const status = await h.queryPermission({ mode });
+      if (status === 'granted') return true;
+    }
+    if (allowPrompt && typeof h.requestPermission === 'function') {
+      const status = await h.requestPermission({ mode });
+      return status === 'granted';
+    }
+    return typeof h.queryPermission !== 'function';
+  } catch {
+    return false;
+  }
+}
+
 export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
   activeAccount,
+  isSupervisorReader: isSupervisorReaderProp,
 }) => {
+  const [urmSupervisorFlag, setUrmSupervisorFlag] = useState<boolean>(
+    () => loadUrmSyncConfig().isSupervisorReader === true
+  );
+  const effectiveIsSupervisor =
+    isSupervisorReaderProp !== undefined
+      ? isSupervisorReaderProp
+      : activeAccount
+      ? isSupervisorRole(resolveAccountRole(activeAccount))
+      : urmSupervisorFlag;
+
   const [scripts, setScripts] = useState<ScriptSkeletonItem[]>(() => loadSavedScripts());
   const [activeScriptId, setActiveScriptId] = useState<string>(() => {
     const initial = loadSavedScripts();
@@ -253,18 +223,46 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
   } | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
-  // Модальное окно «Поделиться скриптом» (выбор Подгруппы и Сотрудника как в Фильтрах Статистики группы)
+  // Модальное окно «Поделиться скриптом» (удобный выбор получателя с Избранным и подгруппами РГ/ВС)
   const [isShareModalOpen, setIsShareModalOpen] = useState(false);
   const [shareTargetScriptId, setShareTargetScriptId] = useState<string | null>(null);
-  const [selectedGroupFilter, setSelectedGroupFilter] = useState<string>('all');
-  const [selectedOperatorFilter, setSelectedOperatorFilter] = useState<string>('all');
-  const [departmentPackages, setDepartmentPackages] = useState<UrmEmployeeStatPackage[]>([]);
+  const [selectedRecipient, setSelectedRecipient] = useState<TmRecipientSelection>(() =>
+    effectiveIsSupervisor
+      ? { id: 'all', name: 'Всем сотрудникам', group: 'all' }
+      : { id: '', name: '', group: 'all' }
+  );
 
   const broadcastRef = useRef<BroadcastChannel | null>(null);
+  const scriptsRef = useRef<ScriptSkeletonItem[]>(scripts);
+  const isPollingRef = useRef(false);
 
   const activeScript = scripts.find((s) => s.id === activeScriptId) || scripts[0] || null;
   const scriptToShare =
     scripts.find((s) => s.id === shareTargetScriptId) || activeScript || null;
+
+  useEffect(() => {
+    scriptsRef.current = scripts;
+  }, [scripts]);
+
+  useEffect(() => {
+    const handleSyncRole = () => {
+      setUrmSupervisorFlag(loadUrmSyncConfig().isSupervisorReader === true);
+    };
+    window.addEventListener('mts-org-config-updated', handleSyncRole);
+    window.addEventListener('mts-urm-sync-config-changed', handleSyncRole);
+    window.addEventListener('storage', handleSyncRole);
+    return () => {
+      window.removeEventListener('mts-org-config-updated', handleSyncRole);
+      window.removeEventListener('mts-urm-sync-config-changed', handleSyncRole);
+      window.removeEventListener('storage', handleSyncRole);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!effectiveIsSupervisor && selectedRecipient.id === 'all') {
+      setSelectedRecipient({ id: '', name: '', group: 'all' });
+    }
+  }, [effectiveIsSupervisor, selectedRecipient.id]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -300,91 +298,28 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
 
   const updateScriptsList = useCallback(
     (updater: (prev: ScriptSkeletonItem[]) => ScriptSkeletonItem[]) => {
-      setScripts((prev) => {
-        const next = updater(prev);
-        saveScriptsToStorage(next);
-        return next;
-      });
+      const next = updater(scriptsRef.current);
+      scriptsRef.current = next;
+      saveScriptsToStorage(next);
+      setScripts(next);
     },
     []
   );
 
-  // Подгрузка пакетов сотрудников из общей сетевой папки при открытии окна «Поделиться»
-  useEffect(() => {
-    if (!isShareModalOpen) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const res = await fetchAllDepartmentStatsFromUrmFolder();
-        if (!cancelled && res.ok) {
-          setDepartmentPackages(res.packages);
-        }
-      } catch {
-        // ignore
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [isShareModalOpen]);
 
-  // Список подгрупп (РГ / ВС) — точно как в «Статистика группы -> Фильтры»
-  const availableGroups = React.useMemo(() => {
-    const accounts = loadAccounts();
-    const set = new Set<string>([
-      ...BUILTIN_SAMPLE_EMPLOYEES.map((s) => s.groupLeaderName),
-      ...departmentPackages.map((p) => (p.groupLeaderName || '').trim()),
-      ...accounts.map((a) => (a.groupLeaderName || '').trim()),
-    ]);
-    set.delete('');
-    return Array.from(set).sort((a, b) => a.localeCompare(b, 'ru'));
-  }, [departmentPackages]);
-
-  // Список сотрудников с учётом выбранной Подгруппы — точно как в «Статистика группы -> Фильтры»
-  const availableEmployees = React.useMemo(() => {
-    const employeeOptionsMap = new Map<string, string>();
-    for (const s of BUILTIN_SAMPLE_EMPLOYEES) {
-      if (
-        selectedGroupFilter === 'all' ||
-        s.groupLeaderName.toLowerCase() === selectedGroupFilter.toLowerCase()
-      ) {
-        employeeOptionsMap.set(s.operatorId, s.operatorName);
-      }
-    }
-    for (const pkg of departmentPackages) {
-      if (
-        selectedGroupFilter === 'all' ||
-        (pkg.groupLeaderName || '').toLowerCase() === selectedGroupFilter.toLowerCase()
-      ) {
-        if (pkg.operatorId && pkg.operatorName) {
-          employeeOptionsMap.set(pkg.operatorId, pkg.operatorName);
-        }
-      }
-    }
-    for (const acc of loadAccounts()) {
-      const accGroup = (acc.groupLeaderName || '').trim();
-      if (
-        selectedGroupFilter === 'all' ||
-        accGroup.toLowerCase() === selectedGroupFilter.toLowerCase()
-      ) {
-        const name = (acc.fullName || acc.login || '').trim();
-        if (acc.login && name) {
-          employeeOptionsMap.set(acc.login, name);
-        }
-      }
-    }
-    return Array.from(employeeOptionsMap.entries()).map(([value, label]) => ({
-      value,
-      label,
-    }));
-  }, [selectedGroupFilter, departmentPackages]);
-
-  // Приём входящего скрипта из локальной сети + добавление в список скриптов + уведомление
+  // Приём входящего скрипта из локальной сети: добавление или обновление существующего по scriptId
   const applyIncomingSharedPacket = useCallback(
-    (packet: SharedScriptNetworkPacket, isLocalSenderEcho = false) => {
-      if (!packet || !packet.packetId || !packet.title) return;
+    (
+      packet: SharedScriptNetworkPacket,
+      isLocalSenderEcho = false
+    ): { applied: boolean; shouldDeleteTransit: boolean } => {
+      if (!packet || !packet.packetId || !packet.title) {
+        return { applied: false, shouldDeleteTransit: false };
+      }
       const processed = loadProcessedPacketIds();
-      if (processed.has(packet.packetId)) return;
+      if (processed.has(packet.packetId)) {
+        return { applied: false, shouldDeleteTransit: false };
+      }
 
       const me = getCurrentUserIdentity();
       const myNameLower = me.displayName.toLowerCase();
@@ -404,29 +339,51 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
         (myNameLower &&
           (packet.targetOperatorName || '').trim().toLowerCase() === myNameLower);
 
-      if ((!matchesGroup || !matchesPerson) && !isLocalSenderEcho) return;
+      if ((!matchesGroup || !matchesPerson) && !isLocalSenderEcho) {
+        return { applied: false, shouldDeleteTransit: false };
+      }
 
       processed.add(packet.packetId);
       saveProcessedPacketIds(processed);
 
+      let isUpdate = false;
       if (!isLocalSenderEcho) {
-        updateScriptsList((prev) => {
-          const exists = prev.some(
-            (s) =>
-              s.id === packet.scriptId ||
-              s.title.trim().toLowerCase() === packet.title.trim().toLowerCase()
+        const currentList = scriptsRef.current;
+        const targetId = packet.scriptId || `shared-${packet.packetId}`;
+        const existingIndex = currentList.findIndex((s) => s.id === targetId);
+        isUpdate = existingIndex !== -1;
+
+        const nextContent = typeof packet.content === 'string' ? packet.content : '';
+        const nextTitle = packet.title.trim() || 'Скрипт';
+        const nextUpdatedAt = packet.timestamp || Date.now();
+
+        if (isUpdate) {
+          updateScriptsList((prev) =>
+            prev.map((item) =>
+              item.id === targetId
+                ? {
+                    ...item,
+                    title: nextTitle,
+                    content: nextContent,
+                    updatedAt: nextUpdatedAt,
+                    sharedFrom: packet.senderName,
+                  }
+                : item
+            )
           );
-          if (exists) return prev;
+        } else {
           const newItem: ScriptSkeletonItem = {
-            id: `shared-${packet.packetId}`,
-            title: packet.title.trim(),
+            id: targetId,
+            title: nextTitle,
+            content: nextContent,
+            updatedAt: nextUpdatedAt,
             sharedFrom: packet.senderName,
           };
-          if (prev.length === 0) {
+          if (currentList.length === 0) {
             setActiveScriptId(newItem.id);
           }
-          return [...prev, newItem];
-        });
+          updateScriptsList((prev) => [...prev, newItem]);
+        }
       }
 
       const targetDescription =
@@ -441,12 +398,20 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
         senderName: packet.senderName,
         targetDescription,
         isIncoming: !isLocalSenderEcho,
+        isUpdate,
       });
+
+      const isSingleRecipient =
+        Boolean(packet.targetOperatorId) && packet.targetOperatorId !== 'all';
+      return {
+        applied: true,
+        shouldDeleteTransit: !isLocalSenderEcho && isSingleRecipient,
+      };
     },
     [getCurrentUserIdentity, updateScriptsList]
   );
 
-  // Синхронизация пакетов скриптов по локальной сети
+  // Синхронизация пакетов скриптов по локальной сети (File System Access API -> Electron IPC)
   useEffect(() => {
     if (typeof BroadcastChannel !== 'undefined') {
       const bc = new BroadcastChannel('mts_tm_scripts_lan_v1');
@@ -473,27 +438,106 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
     window.addEventListener('storage', handleStorage);
 
     const pollNetworkFolder = async () => {
-      const cfg = loadUrmSyncConfig();
-      const api = getElectronNetBridge();
-      if (!api?.urmSyncReadAll || !cfg.networkFolderPath?.trim()) return;
+      if (isPollingRef.current) return;
+      isPollingRef.current = true;
       try {
-        const res = await api.urmSyncReadAll(cfg.networkFolderPath.trim());
-        if (res.ok && Array.isArray(res.files)) {
-          const feedFile = res.files.find((f) => f.name === NETWORK_SHARED_SCRIPTS_FILENAME);
-          if (feedFile?.content) {
-            const feed = JSON.parse(feedFile.content) as SharedScriptNetworkPacket[];
-            if (Array.isArray(feed)) {
-              for (const pkt of feed.slice(-20)) {
-                applyIncomingSharedPacket(pkt, false);
+        const now = Date.now();
+        // 1. Сначала пробуем подключенную через Проводник Windows папку (File System Access API)
+        const dirHandle = await getDirectoryHandleFromIdb();
+        if (dirHandle && (await ensureFolderPermission(dirHandle, 'read', false))) {
+          const collectedPackets: {
+            fileName: string;
+            packet: SharedScriptNetworkPacket;
+          }[] = [];
+
+          const iter = (
+            dirHandle as unknown as { values: () => AsyncIterable<FileSystemHandle> }
+          ).values();
+          for await (const entry of iter) {
+            if (entry.kind === 'file' && entry.name.startsWith(NETWORK_SHARED_SCRIPT_PREFIX)) {
+              try {
+                const file = await (entry as FileSystemFileHandle).getFile();
+                const text = await file.text();
+                const parsed = JSON.parse(text) as SharedScriptNetworkPacket;
+                if (parsed && parsed.packetId) {
+                  collectedPackets.push({ fileName: entry.name, packet: parsed });
+                }
+              } catch {
+                // файл может быть ещё в процессе записи
               }
+            }
+          }
+
+          collectedPackets.sort((a, b) => (a.packet.timestamp || 0) - (b.packet.timestamp || 0));
+          for (const item of collectedPackets) {
+            const outcome = applyIncomingSharedPacket(item.packet, false);
+            const isExpired = now - (item.packet.timestamp || 0) > TRANSIT_PACKET_TTL_MS;
+            if (outcome.shouldDeleteTransit || isExpired) {
+              try {
+                if (await ensureFolderPermission(dirHandle, 'readwrite', false)) {
+                  const remover = dirHandle as unknown as {
+                    removeEntry?: (name: string) => Promise<void>;
+                  };
+                  if (typeof remover.removeEntry === 'function') {
+                    await remover.removeEntry(item.fileName);
+                  }
+                }
+              } catch {
+                // ignore cleanup errors
+              }
+            }
+          }
+          return;
+        }
+
+        // 2. Если ручки папки нет — читаем через Electron IPC по networkFolderPath
+        const cfg = loadUrmSyncConfig();
+        const api = getElectronNetBridge();
+        const folderPath = cfg.networkFolderPath?.trim();
+        if (!api?.urmSyncReadAll || !folderPath) return;
+
+        const res = await api.urmSyncReadAll(folderPath);
+        if (res.ok && Array.isArray(res.files)) {
+          const shareFiles = res.files.filter((f) => {
+            const fName = f.fileName || f.name || '';
+            return fName.startsWith(NETWORK_SHARED_SCRIPT_PREFIX);
+          });
+
+          const parsedList: {
+            fileName: string;
+            packet: SharedScriptNetworkPacket;
+          }[] = [];
+
+          for (const fileItem of shareFiles) {
+            const fName = fileItem.fileName || fileItem.name || '';
+            if (!fileItem.content) continue;
+            try {
+              const pkt = JSON.parse(fileItem.content) as SharedScriptNetworkPacket;
+              if (pkt && pkt.packetId) {
+                parsedList.push({ fileName: fName, packet: pkt });
+              }
+            } catch {
+              // ignore malformed packet
+            }
+          }
+
+          parsedList.sort((a, b) => (a.packet.timestamp || 0) - (b.packet.timestamp || 0));
+          for (const item of parsedList) {
+            const outcome = applyIncomingSharedPacket(item.packet, false);
+            const isExpired = now - (item.packet.timestamp || 0) > TRANSIT_PACKET_TTL_MS;
+            if ((outcome.shouldDeleteTransit || isExpired) && api.urmSyncDelete) {
+              await api.urmSyncDelete(folderPath, item.fileName);
             }
           }
         }
       } catch {
         // ignore
+      } finally {
+        isPollingRef.current = false;
       }
     };
 
+    pollNetworkFolder();
     const intervalId = window.setInterval(pollNetworkFolder, 6000);
     return () => {
       window.removeEventListener('storage', handleStorage);
@@ -508,6 +552,8 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
     const newItem: ScriptSkeletonItem = {
       id: `script-${Date.now()}`,
       title: `Скрипт ${nextNum}`,
+      content: '',
+      updatedAt: Date.now(),
     };
     updateScriptsList((prev) => [...prev, newItem]);
     setActiveScriptId(newItem.id);
@@ -518,11 +564,22 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
     const trimmed = editingTitleDraft.trim();
     if (trimmed) {
       updateScriptsList((prev) =>
-        prev.map((item) => (item.id === id ? { ...item, title: trimmed } : item))
+        prev.map((item) =>
+          item.id === id ? { ...item, title: trimmed, updatedAt: Date.now() } : item
+        )
       );
     }
     setEditingScriptId(null);
     setEditingTitleDraft('');
+  };
+
+  // Автосохранение текста скрипта в localStorage
+  const handleUpdateScriptContent = (id: string, nextContent: string) => {
+    updateScriptsList((prev) =>
+      prev.map((item) =>
+        item.id === id ? { ...item, content: nextContent, updatedAt: Date.now() } : item
+      )
+    );
   };
 
   // Удаление скрипта (разрешено удалять вплоть до пустого списка)
@@ -558,20 +615,24 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
     });
   };
 
-  // Отправка выбранного скрипта по выбранной Подгруппе / Сотруднику
+  // Отправка выбранного скрипта выбранному получателю / подгруппе / всей группе
   const handleSendScriptToNetwork = async () => {
-    if (!scriptToShare) return;
+    if (!scriptToShare || !selectedRecipient.id) return;
+    if (selectedRecipient.id === 'all' && !effectiveIsSupervisor) {
+      setSelectedRecipient({ id: '', name: '', group: 'all' });
+      return;
+    }
     const { displayName: senderName } = getCurrentUserIdentity();
-    const chosenEmp = availableEmployees.find((e) => e.value === selectedOperatorFilter);
 
     const packet: SharedScriptNetworkPacket = {
       packetId: `pkt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       scriptId: scriptToShare.id,
       title: scriptToShare.title.trim() || 'Скрипт',
+      content: scriptToShare.content || '',
       senderName,
-      targetGroup: selectedGroupFilter,
-      targetOperatorId: selectedOperatorFilter,
-      targetOperatorName: chosenEmp ? chosenEmp.label : 'Все сотрудники',
+      targetGroup: selectedRecipient.group || 'all',
+      targetOperatorId: selectedRecipient.id || 'all',
+      targetOperatorName: selectedRecipient.name || 'Все сотрудники',
       timestamp: Date.now(),
     };
 
@@ -582,14 +643,31 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
       localStorage.setItem(STORAGE_TM_SHARED_FEED_KEY, JSON.stringify(nextFeed));
       broadcastRef.current?.postMessage({ type: 'tm_script_shared', packet });
 
-      const cfg = loadUrmSyncConfig();
-      const api = getElectronNetBridge();
-      if (api?.urmSyncWrite && cfg.networkFolderPath?.trim()) {
-        await api.urmSyncWrite(
-          cfg.networkFolderPath.trim(),
-          NETWORK_SHARED_SCRIPTS_FILENAME,
-          JSON.stringify(nextFeed)
-        );
+      const shareFileName = `${NETWORK_SHARED_SCRIPT_PREFIX}${packet.packetId}${NETWORK_SHARED_SCRIPT_EXT}`;
+      const serialized = JSON.stringify(packet);
+      let written = false;
+
+      // 1. Сначала пробуем File System Access API (подключённая через Проводник папка)
+      const dirHandle = await getDirectoryHandleFromIdb();
+      if (dirHandle && (await ensureFolderPermission(dirHandle, 'readwrite', true))) {
+        try {
+          const fh = await dirHandle.getFileHandle(shareFileName, { create: true });
+          const writable = await fh.createWritable();
+          await writable.write(serialized);
+          await writable.close();
+          written = true;
+        } catch {
+          written = false;
+        }
+      }
+
+      // 2. Фоллбэк: прямой путь через Electron IPC
+      if (!written) {
+        const cfg = loadUrmSyncConfig();
+        const api = getElectronNetBridge();
+        if (api?.urmSyncWrite && cfg.networkFolderPath?.trim()) {
+          await api.urmSyncWrite(cfg.networkFolderPath.trim(), shareFileName, serialized);
+        }
       }
     } catch {
       // ignore
@@ -690,8 +768,20 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
           </h2>
         </div>
 
-        <div className="flex-1 p-5 overflow-y-auto">
-          <div className="w-full h-full rounded-2xl bg-[#F4F5F7]/70 border border-dashed border-[#D5D8DD]" />
+        <div className="flex-1 p-5 flex flex-col overflow-hidden">
+          {activeScript ? (
+            <textarea
+              value={activeScript.content}
+              onChange={(e) => handleUpdateScriptContent(activeScript.id, e.target.value)}
+              placeholder="Введите текст скрипта..."
+              aria-label="Текст скрипта"
+              className="w-full h-full flex-1 resize-none rounded-2xl bg-[#F8F9FB] focus:bg-white border border-[#EBECEF] focus:border-[#0077FF] focus:ring-1 focus:ring-[#0077FF]/30 p-4 sm:p-5 text-sm leading-relaxed text-[#1D2023] placeholder:text-[#8C95A0] focus:outline-none transition-all"
+            />
+          ) : (
+            <div className="w-full h-full rounded-2xl bg-[#F8F9FB] border border-[#EBECEF] flex items-center justify-center p-6 text-sm text-[#626C77]">
+              Выберите или добавьте скрипт слева
+            </div>
+          )}
         </div>
       </section>
 
@@ -773,38 +863,15 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
               </button>
             </div>
 
-            {/* Тело окна: выбор Подгруппы и Сотрудника как в Статистике группы */}
-            <div className="p-6 space-y-5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div className="space-y-1.5">
-                  <span className="block text-xs font-semibold text-[#626C77]">Подгруппа</span>
-                  <MtsDropdownSelect
-                    value={selectedGroupFilter}
-                    ariaLabel="Выбор подгруппы"
-                    options={[
-                      { value: 'all', label: 'Все подгруппы' },
-                      ...availableGroups.map((g) => ({ value: g, label: g })),
-                    ]}
-                    onChange={(nextVal) => {
-                      setSelectedGroupFilter(nextVal);
-                      setSelectedOperatorFilter('all');
-                    }}
-                  />
-                </div>
-
-                <div className="space-y-1.5">
-                  <span className="block text-xs font-semibold text-[#626C77]">Сотрудник</span>
-                  <MtsDropdownSelect
-                    value={selectedOperatorFilter}
-                    ariaLabel="Выбор сотрудника"
-                    options={[
-                      { value: 'all', label: 'Все сотрудники' },
-                      ...availableEmployees,
-                    ]}
-                    onChange={(nextVal) => setSelectedOperatorFilter(nextVal)}
-                  />
-                </div>
-              </div>
+            {/* Тело окна: быстрый поиск, чипсы подгрупп РГ/ВС и Избранные секции ТМ */}
+            <div className="p-5">
+              <NetworkRecipientPicker
+                sectionKey="tm"
+                selectedRecipientId={selectedRecipient.id}
+                selectedGroupFilter={selectedRecipient.group}
+                onSelect={(id, name, group) => setSelectedRecipient({ id, name, group })}
+                allowBroadcastAll={effectiveIsSupervisor}
+              />
             </div>
 
             {/* Нижние кнопки: ОТМЕНА и ОТПРАВИТЬ */}
@@ -818,8 +885,12 @@ export const TmWorkspaceBackSide: React.FC<TmWorkspaceBackSideProps> = ({
               </button>
               <button
                 type="button"
+                disabled={
+                  !selectedRecipient.id ||
+                  (selectedRecipient.id === 'all' && !effectiveIsSupervisor)
+                }
                 onClick={handleSendScriptToNetwork}
-                className="flex-1 h-12 rounded-full bg-[#FF0023] hover:bg-[#E30613] text-white text-xs font-bold uppercase tracking-wide transition-colors shadow-sm cursor-pointer"
+                className="flex-1 h-12 rounded-full bg-[#FF0023] hover:bg-[#E30613] disabled:opacity-45 text-white text-xs font-bold uppercase tracking-wide transition-colors shadow-sm cursor-pointer disabled:cursor-not-allowed"
               >
                 ОТПРАВИТЬ
               </button>

@@ -1441,6 +1441,14 @@ export async function publishKnowledgeBaseToNetworkFolder(
 ): Promise<{ ok: boolean; uploadedImages: number; revision: number; error?: string }> {
   try {
     const urmConfig = loadUrmSyncConfig();
+    if (!urmConfig.isSupervisorReader) {
+      return {
+        ok: false,
+        uploadedImages: 0,
+        revision: 0,
+        error: 'Общая публикация базы знаний доступна только руководителям (РГ / ВС)',
+      };
+    }
     const promotedTeam = promotePersonalEditsToTeamLayer(scope, authorName, authorRole, comment);
     const neededImageIds = collectReferencedTeamImageIds(promotedTeam);
     const localImagesMap = await getAllImageAssetsMapFromIdb();

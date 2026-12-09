@@ -14,10 +14,16 @@ contextBridge.exposeInMainWorld('electronAPI', {
     }
   },
   urmGetOsUser: () => ipcRenderer.invoke('urm-get-os-user'),
+  urmSetNetworkPath: (folderPath) =>
+    ipcRenderer.invoke('urm-set-network-path', { folderPath }),
+  urmPublishUpdate: (payload) =>
+    ipcRenderer.invoke('urm-publish-update', payload),
   urmSyncWrite: (folderPath, fileName, content) =>
     ipcRenderer.invoke('urm-sync-write', { folderPath, fileName, content }),
   urmSyncReadAll: (folderPath) =>
     ipcRenderer.invoke('urm-sync-read-all', { folderPath }),
+  urmSyncDelete: (folderPath, fileName) =>
+    ipcRenderer.invoke('urm-sync-delete', { folderPath, fileName }),
 
   // Выносные окна «Калька» за пределами главного окна
   kalkaSyncWindows: (payload) =>

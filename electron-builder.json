@@ -1,23 +1,22 @@
 {
   "appId": "ru.mts.mnp.retention",
-  "productName": "МТС Сохранение | MNP Исходящие",
+  "productName": "MTC_MNP",
   "directories": {
     "output": "release",
     "buildResources": "public"
   },
   "files": [
     "dist/**/*",
+    "!dist/*.asar",
+    "!dist/*.mtsupdate",
+    "!dist/*.zip",
     "electron/**/*",
+    "public/*.ico",
+    "public/*.png",
     "package.json"
   ],
   "win": {
     "target": [
-      {
-        "target": "nsis",
-        "arch": [
-          "x64"
-        ]
-      },
       {
         "target": "portable",
         "arch": [
@@ -25,13 +24,10 @@
         ]
       }
     ],
-    "icon": "public/pwa-512x512.png"
+    "icon": "public/pwa-512x512.png",
+    "requestedExecutionLevel": "asInvoker"
   },
-  "nsis": {
-    "oneClick": false,
-    "allowToChangeInstallationDirectory": true,
-    "createDesktopShortcut": true,
-    "createStartMenuShortcut": true,
-    "shortcutName": "МТС Сохранение MNP"
+  "portable": {
+    "artifactName": "MTC_MNP.exe"
   }
 }

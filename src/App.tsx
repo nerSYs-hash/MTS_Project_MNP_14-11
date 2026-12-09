@@ -2,8 +2,8 @@
  * Рабочее место оператора группы сохранения клиентов МТС (MNP)
  * Полная интеграция: таймеры перезвона, часы ПК, автоопределение поясов РФ и расчет конверсии
  */
-import React, { useState, useEffect, useRef } from 'react';
-import { ChevronDown, Maximize2 } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { ArrowUp, ChevronDown, Maximize2 } from 'lucide-react';
 import { Header } from './components/Header';
 import { KpiDashboard } from './components/KpiDashboard';
 import { AddClientForm } from './components/AddClientForm';
@@ -28,6 +28,7 @@ import {
 } from './components/SupervisorAccessModal';
 import { PostUpdateBanner } from './components/PostUpdateBanner';
 import { TmWorkspaceBackSide } from './components/TmWorkspaceBackSide';
+import { ENABLE_TM_MODULE } from './config/featureFlags';
 import {
   MnpCompetitorsSidePanel,
   DetachedCompetitorsHost,
@@ -35,11 +36,29 @@ import {
 import {
   CompetitorsUiState,
   loadCompetitorsUiState,
+  pollCompetitorCardShares,
+  pullCompetitorsFromNetworkFolder,
   saveCompetitorsUiState,
 } from './utils/competitorsStore';
 import { pullKnowledgeBaseFromNetworkFolder } from './utils/knowledgeBaseSync';
 import { CURRENT_APP_VERSION } from './utils/updateManager';
-import { loadUrmSyncConfig, pushEmployeeStatsToUrmFolder } from './utils/urmStatSync';
+import {
+  UrmSyncConfig,
+  UrmUserRole,
+  loadUrmSyncConfig,
+  saveUrmSyncConfig,
+  ensureDefaultUrmPathAndInitialSync,
+  pullOrgConfigFromNetworkFolder,
+  pushEmployeeStatsToUrmFolder,
+  identifyEmployeeByWindowsLogin,
+  getRoleDisplayLabel,
+  resolveAccountRole,
+  isSupervisorRole,
+  getMoscowDateIso,
+  recordDateToMoscowIso,
+  recalculateMonthlyArchivesFromRecords,
+  saveLocalMonthlyArchives,
+} from './utils/urmStatSync';
 import { useSystemClock } from './hooks/useSystemClock';
 import {
   ClientLead,
@@ -77,9 +96,12 @@ import {
 } from './data/regionsData';
 import { playChimeSound, sendDesktopNotification } from './utils/audioAlert';
 import {
+  loadSenderNameFromStorage,
   parseMtsClipboardPayload,
+  pollNetworkLeadTransfers,
   recordLeadOutcomeInSmartBox,
   registerIncomingShareBatch,
+  sendLeadReceiptToNetworkFolder,
   writeMtsTokenToClipboard,
   SharedPackagePayload,
   SavedReceiptPayload,
@@ -170,6 +192,16 @@ function MainAppWorkspace() {
   const [supervisorSession, setSupervisorSession] = useState<SupervisorAccount | null>(() =>
     loadActiveAccountSession()
   );
+  const [urmSyncConfig, setUrmSyncConfig] = useState<UrmSyncConfig>(() => loadUrmSyncConfig());
+
+  const currentRole: UrmUserRole = useMemo(() => {
+    if (supervisorSession) {
+      return resolveAccountRole(supervisorSession);
+    }
+    return urmSyncConfig.isSupervisorReader ? 'rg' : 'expert';
+  }, [supervisorSession, urmSyncConfig.isSupervisorReader]);
+
+  const isSupervisorReader = isSupervisorRole(currentRole);
 
   // Состояние «Кальки» (2-я капелька Жемчужины)
   const [kalkaZones, setKalkaZones] = useState<KalkaZoneItem[]>(() => {
@@ -320,8 +352,10 @@ function MainAppWorkspace() {
     saveCompetitorsUiState(next);
   };
 
+  const effectiveIsPageFlipped = ENABLE_TM_MODULE ? isPageFlipped : false;
+
   const handleTogglePageFlip = () => {
-    if (!isDevBranchMode) return;
+    if (!ENABLE_TM_MODULE) return;
     setClockGlowCycle((c) => c + 1);
     setIsPageFlipped((prev) => !prev);
   };
@@ -350,19 +384,13 @@ function MainAppWorkspace() {
     } catch {
       // ignore
     }
-    if (!next) {
-      setIsPageFlipped(false);
-      setIsBookWindowOpen(false);
-      setIsSupervisorModalOpen(false);
-      setIsCompetitorsDetached(false);
-      setIsCompetitorsPanelOpen(false);
-    }
     dispatchSharePushToast({
-      phone: next ? 'Режим разработки (Dev)' : 'Режим сотрудника v2.8.0',
+      kind: 'info',
+      phone: next ? 'Технический режим (Dev)' : 'Обычный режим',
       badgeText: next ? 'Dev ВКЛ' : 'Dev ВЫКЛ',
       title: next
-        ? 'Включены: Жемчужина, Статистика группы, 3D и анимации'
-        : 'Экспериментальные функции скрыты',
+        ? 'Включены технические инструменты отладки'
+        : 'Технические инструменты отладки скрыты',
       subtitle: 'Переключение по коду 79293664010',
     });
   };
@@ -370,32 +398,78 @@ function MainAppWorkspace() {
   // Множество id лидов, о которых уже проигран звуковой сигнал при истечении таймера
   const notifiedLeadIdsRef = useRef<Set<string>>(new Set());
   const queueSectionRef = useRef<HTMLDivElement>(null);
+  const applyIncomingSharePackageRef = useRef<(pkg: SharedPackagePayload) => void>(() => {});
+  const applyIncomingSavedReceiptRef = useRef<(receipt: SavedReceiptPayload) => void>(() => {});
+
+  // Кнопка быстрого возврата наверх экрана при прокрутке ниже 280px
+  const [showScrollTop, setShowScrollTop] = useState(false);
+
+  useEffect(() => {
+    const handleScroll = () => {
+      const y = window.scrollY || document.documentElement.scrollTop || 0;
+      setShowScrollTop(y > 280);
+    };
+    handleScroll();
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, []);
 
   // Автоматическое обновление заголовка окна программы: МТС_MNP_<версия>
   useEffect(() => {
     document.title = `МТС_MNP_${CURRENT_APP_VERSION}`;
   }, []);
 
-  // Фоновая проверка обновлений скриптов ТМ и условий конкурентов MNP из сетевой папки (неразрушающее слияние)
+  // Фоновая проверка обновлений условий конкурентов MNP и оргконфигурации из сетевой папки
   useEffect(() => {
-    if (!isDevBranchMode) return;
     let isMounted = true;
 
     const checkKbUpdates = async () => {
       try {
-        const res = await pullKnowledgeBaseFromNetworkFolder();
+        if (ENABLE_TM_MODULE) {
+          const res = await pullKnowledgeBaseFromNetworkFolder();
+          if (!isMounted) return;
+          if (res.ok && res.updated) {
+            dispatchSharePushToast({
+              kind: 'tm_scripts_sync',
+              phone: 'База скриптов ТМ и условий MNP',
+              badgeText: 'СИНХРОНИЗАЦИЯ',
+              title: res.comment
+                ? `Обновление от ${res.author || 'ВС/РГ'}: ${res.comment}`
+                : `Получено обновление базы от ${res.author || 'ВС/РГ'}`,
+              subtitle:
+                res.newConflictsCount > 0
+                  ? `Найдено пересечений с вашими правками: ${res.newConflictsCount} (ваши данные сохранены)`
+                  : 'Все ваши личные заметки и скриншоты сохранены',
+            });
+          }
+        }
+
+        const compRes = await pullCompetitorsFromNetworkFolder();
         if (!isMounted) return;
-        if (res.ok && res.updated) {
+        if (compRes.ok && compRes.updated) {
           dispatchSharePushToast({
-            phone: 'База скриптов ТМ и условий MNP',
+            kind: 'competitors_sync',
+            phone: 'Условия конкурентов MNP',
             badgeText: 'СИНХРОНИЗАЦИЯ',
-            title: res.comment
-              ? `Обновление от ${res.author || 'ВС/РГ'}: ${res.comment}`
-              : `Получено обновление базы от ${res.author || 'ВС/РГ'}`,
+            title: `Обновлены условия конкурентов — от ${compRes.author || 'ВС/РГ'}`,
             subtitle:
-              res.newConflictsCount > 0
-                ? `Найдено пересечений с вашими правками: ${res.newConflictsCount} (ваши данные сохранены)`
-                : 'Все ваши личные заметки и скриншоты сохранены',
+              compRes.downloadedImages > 0
+                ? `Загружено скриншотов: ${compRes.downloadedImages}`
+                : 'Описания тарифов и условия операторов обновлены',
+          });
+        }
+
+        const orgRes = await pullOrgConfigFromNetworkFolder();
+        if (!isMounted) return;
+        if (orgRes.ok && orgRes.kpiTargetsUpdated) {
+          dispatchSharePushToast({
+            kind: 'kpi_sync',
+            phone: 'Статистика и КПЭ',
+            badgeText: 'КПЭ',
+            title: 'Обновлены плановые показатели КПЭ',
+            subtitle: orgRes.updatedBy
+              ? `Обновил: ${orgRes.updatedBy}`
+              : 'Планы и пороги конверсии обновлены',
           });
         }
       } catch {
@@ -410,7 +484,173 @@ function MainAppWorkspace() {
       window.clearTimeout(initialTimer);
       window.clearInterval(intervalId);
     };
-  }, [isDevBranchMode]);
+  }, []);
+
+  // Безопасная автоидентификация сотрудника УРМ по логину Windows при запуске и живое обновление роли из сети
+  useEffect(() => {
+    let isMounted = true;
+
+    const runWindowsIdentityCheck = async () => {
+      try {
+        // Сначала автоподключаем путь УРМ по умолчанию / локальный мост и читаем stat_org_config_v1.mtsstat (до входа в профиль)
+        await ensureDefaultUrmPathAndInitialSync().catch(() => {});
+        if (!isMounted) return;
+        setUrmSyncConfig(loadUrmSyncConfig());
+
+        const prevSession = loadActiveAccountSession();
+        const res = await identifyEmployeeByWindowsLogin();
+        if (!isMounted || !res.matched || !res.account) return;
+
+        const matchedAccount = res.account as SupervisorAccount;
+        setSupervisorSession(matchedAccount);
+
+        const isNewAutoSignIn =
+          !prevSession ||
+          prevSession.login.toLowerCase() !== matchedAccount.login.toLowerCase();
+
+        if (isNewAutoSignIn) {
+          dispatchSharePushToast({
+            kind: 'info',
+            phone: matchedAccount.fullName || matchedAccount.login,
+            badgeText: getRoleDisplayLabel(resolveAccountRole(matchedAccount)).toUpperCase(),
+            title: 'Сотрудник определён по Windows-логину',
+            subtitle: matchedAccount.groupLeaderName
+              ? `Подгруппа: ${matchedAccount.groupLeaderName}`
+              : `Логин: ${matchedAccount.login}`,
+          });
+        }
+      } catch {
+        // тихий режим: при недоступности папки сотрудник может войти вручную
+      }
+    };
+
+    const syncUnifiedPermissionsFromStorage = () => {
+      if (!isMounted) return;
+      const refreshedCfg = loadUrmSyncConfig();
+      setUrmSyncConfig((prev) =>
+        JSON.stringify(prev) === JSON.stringify(refreshedCfg) ? prev : refreshedCfg
+      );
+
+      const refreshedSession = loadActiveAccountSession();
+      if (refreshedSession) {
+        const nextRole = resolveAccountRole(refreshedSession);
+        const nextSup = isSupervisorRole(nextRole);
+        const normalizedSession: SupervisorAccount = {
+          ...refreshedSession,
+          role: nextRole,
+          isSupervisorReader: nextSup,
+        };
+        setSupervisorSession((prev) => {
+          if (
+            prev &&
+            prev.login.toLowerCase() === normalizedSession.login.toLowerCase() &&
+            prev.fullName === normalizedSession.fullName &&
+            prev.groupLeaderName === normalizedSession.groupLeaderName &&
+            prev.vsLogin === normalizedSession.vsLogin &&
+            prev.rgLogin === normalizedSession.rgLogin &&
+            prev.role === normalizedSession.role &&
+            prev.isSupervisorReader === normalizedSession.isSupervisorReader &&
+            prev.windowsLogin === normalizedSession.windowsLogin
+          ) {
+            return prev;
+          }
+          return normalizedSession;
+        });
+      } else {
+        setSupervisorSession((prev) => (prev === null ? prev : null));
+      }
+    };
+
+    void runWindowsIdentityCheck();
+    window.addEventListener('mts-org-config-updated', syncUnifiedPermissionsFromStorage);
+    window.addEventListener('mts-urm-sync-config-changed', syncUnifiedPermissionsFromStorage);
+    window.addEventListener('storage', syncUnifiedPermissionsFromStorage);
+    return () => {
+      isMounted = false;
+      window.removeEventListener('mts-org-config-updated', syncUnifiedPermissionsFromStorage);
+      window.removeEventListener('mts-urm-sync-config-changed', syncUnifiedPermissionsFromStorage);
+      window.removeEventListener('storage', syncUnifiedPermissionsFromStorage);
+    };
+  }, []);
+
+  // Фоновый опрос общей сетевой папки каждые 10 секунд для прямой передачи карточек и возврата квитанций
+  useEffect(() => {
+    let isMounted = true;
+    let isPolling = false;
+
+    const checkNetworkLeadTransfers = async () => {
+      if (isPolling || !isMounted) return;
+      const cfg = loadUrmSyncConfig();
+      const myOperatorId = (supervisorSession?.login || cfg.operatorId || '').trim();
+      const myFullName = (
+        supervisorSession?.fullName ||
+        cfg.operatorName ||
+        loadSenderNameFromStorage() ||
+        ''
+      ).trim();
+      if (!myOperatorId && !myFullName) return;
+
+      isPolling = true;
+      try {
+        const res = await pollNetworkLeadTransfers(myOperatorId, myFullName);
+        if (!isMounted || !res.ok) return;
+
+        res.incomingPackages.forEach((pkg, idx) => {
+          if (idx === 0) {
+            applyIncomingSharePackageRef.current(pkg);
+          } else {
+            window.setTimeout(() => {
+              if (isMounted) applyIncomingSharePackageRef.current(pkg);
+            }, idx * 150);
+          }
+        });
+
+        res.incomingReceipts.forEach((rcpt, idx) => {
+          if (idx === 0) {
+            applyIncomingSavedReceiptRef.current(rcpt);
+          } else {
+            window.setTimeout(() => {
+              if (isMounted) applyIncomingSavedReceiptRef.current(rcpt);
+            }, idx * 250);
+          }
+        });
+
+        const myGroupName = (
+          supervisorSession?.groupLeaderName ||
+          cfg.groupLeaderName ||
+          ''
+        ).trim();
+        const compShareRes = await pollCompetitorCardShares(
+          myOperatorId,
+          myFullName,
+          myGroupName
+        );
+        if (isMounted && compShareRes.ok && compShareRes.received.length > 0) {
+          compShareRes.received.forEach((card) => {
+            dispatchSharePushToast({
+              kind: 'competitors_sync',
+              phone: 'Условия конкурентов MNP',
+              badgeText: 'СИНХРОНИЗАЦИЯ',
+              title: `Получены условия: ${card.operatorName}`,
+              subtitle: `От: ${card.senderName}`,
+            });
+          });
+        }
+      } catch {
+        // тихая фоновая проверка без прерывания работы
+      } finally {
+        isPolling = false;
+      }
+    };
+
+    const initialTimer = window.setTimeout(checkNetworkLeadTransfers, 2500);
+    const intervalId = window.setInterval(checkNetworkLeadTransfers, 10000);
+    return () => {
+      isMounted = false;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [supervisorSession?.login, supervisorSession?.fullName, supervisorSession?.groupLeaderName]);
 
   // Автосохранение в localStorage при изменениях
   useEffect(() => {
@@ -434,6 +674,7 @@ function MainAppWorkspace() {
 
   useEffect(() => {
     saveShiftHistoryToStorage(shiftHistory);
+    saveLocalMonthlyArchives(recalculateMonthlyArchivesFromRecords(shiftHistory));
   }, [shiftHistory]);
 
   // Бесконтактная фоновая передача статистики сотрудника в общую папку при каждом изменении или входе в профиль
@@ -444,7 +685,8 @@ function MainAppWorkspace() {
     const cfg = loadUrmSyncConfig();
     if (!cfg.enabled) return;
     const timer = window.setTimeout(() => {
-      pushEmployeeStatsToUrmFolder(shiftHistory, stats, cfg).catch(() => {
+      const archives = recalculateMonthlyArchivesFromRecords(shiftHistory);
+      pushEmployeeStatsToUrmFolder(shiftHistory, stats, cfg, archives).catch(() => {
         // тихая фоновая синхронизация без прерывания работы оператора
       });
     }, 600);
@@ -820,12 +1062,12 @@ function MainAppWorkspace() {
     if (api?.competitorsSyncWindow) {
       api
         .competitorsSyncWindow({
-          isOpen: isDevBranchMode && isCompetitorsPanelOpen && !isPageFlipped,
+          isOpen: isCompetitorsPanelOpen && !isPageFlipped,
           isDetached: isCompetitorsDetached,
         })
         .catch(() => {});
     }
-  }, [isDevBranchMode, isCompetitorsPanelOpen, isPageFlipped, isCompetitorsDetached]);
+  }, [isCompetitorsPanelOpen, isPageFlipped, isCompetitorsDetached]);
 
   useEffect(() => {
     const api = (window as unknown as {
@@ -895,6 +1137,8 @@ function MainAppWorkspace() {
       const { leadId, phone } = customEvent.detail || {};
 
       setIsStandbyMode(false);
+      setIsPageFlipped(false);
+      setIsBookWindowOpen(false);
 
       let targetId = leadId;
       if (!targetId && phone) {
@@ -920,6 +1164,47 @@ function MainAppWorkspace() {
     window.addEventListener('mts-focus-lead', handleFocusLead);
     return () => window.removeEventListener('mts-focus-lead', handleFocusLead);
   }, [leads]);
+
+  // Слушатели контекстных переходов из Push-уведомлений (Конкуренты MNP, Статистика и КПЭ)
+  useEffect(() => {
+    const handleOpenCompetitors = () => {
+      setIsStandbyMode(false);
+      setIsBookWindowOpen(false);
+      setIsPageFlipped(false);
+      setIsCompetitorsPanelOpen(true);
+      setCompetitorsUi((prev) => {
+        if (!prev.isCollapsed) return prev;
+        const next: CompetitorsUiState = { ...prev, isCollapsed: false };
+        saveCompetitorsUiState(next);
+        return next;
+      });
+    };
+
+    const handleOpenTmWorkspace = () => {
+      if (!ENABLE_TM_MODULE) return;
+      setIsStandbyMode(false);
+      setIsBookWindowOpen(false);
+      setIsPageFlipped(true);
+    };
+
+    const handleOpenBookWorkspace = () => {
+      setIsStandbyMode(false);
+      setIsBookWindowOpen(true);
+    };
+
+    window.addEventListener('mts-open-competitors-panel', handleOpenCompetitors);
+    if (ENABLE_TM_MODULE) {
+      window.addEventListener('mts-open-tm-workspace', handleOpenTmWorkspace);
+    }
+    window.addEventListener('mts-open-book-workspace', handleOpenBookWorkspace);
+    return () => {
+      window.removeEventListener('mts-open-competitors-panel', handleOpenCompetitors);
+      if (ENABLE_TM_MODULE) {
+        window.removeEventListener('mts-open-tm-workspace', handleOpenTmWorkspace);
+      }
+      window.removeEventListener('mts-open-book-workspace', handleOpenBookWorkspace);
+    };
+  }, []);
 
   // Вычисление конверсии в процентах
   const recalculateStats = (partial: Partial<ShiftStats>) => {
@@ -1014,6 +1299,7 @@ function MainAppWorkspace() {
     }
   ) => {
     const now = Date.now();
+    const targetLead = leads.find((l) => l.id === id);
 
     setLeads((prev) =>
       prev.map((lead) => {
@@ -1167,40 +1453,6 @@ function MainAppWorkspace() {
                 return [histRecord, ...prev];
               });
             }
-
-            // Если этот контакт был ранее принят от коллеги — упаковываем в «Умный бокс» (Вариант Б) и вызываем Push
-            if (isReceivedFromColleague) {
-              const boxRes = recordLeadOutcomeInSmartBox(lead, {
-                finalStatus: 'saved',
-                historyType: savedType,
-                attemptCount: finalAttempts,
-                notes: finalNotes,
-              });
-              const senderLabel =
-                lead.sharedFromName && lead.sharedFromName.trim()
-                  ? lead.sharedFromName.trim()
-                  : 'коллеги';
-              const isAllDone = boxRes.isMultiBatch && boxRes.pendingCount === 0;
-              dispatchSharePushToast({
-                kind: 'share_result_ready',
-                phone: isAllDone
-                  ? `Бокс готов (${boxRes.totalCount} из ${boxRes.totalCount})`
-                  : lead.phone,
-                badgeText: boxRes.isMultiBatch
-                  ? `Сохранен • ${boxRes.completedCount}/${boxRes.totalCount}`
-                  : 'Сохранен',
-                title: `От ${senderLabel}`,
-                subtitle: boxRes.isMultiBatch
-                  ? isAllDone
-                    ? `Все ${boxRes.totalCount} шт. обработаны — отправьте ссылку`
-                    : `В работе ещё ${boxRes.pendingCount} шт. • можно скопировать сейчас`
-                  : `От ${senderLabel}`,
-                receiptToken: boxRes.token,
-                actionLabel: boxRes.isMultiBatch
-                  ? `Скопировать результат (${boxRes.completedCount}/${boxRes.totalCount})`
-                  : 'Скопировать результат',
-              });
-            }
           }
         } else if (newStatus === 'refused') {
           nextTargetTime = null;
@@ -1276,39 +1528,6 @@ function MainAppWorkspace() {
                   return copy;
                 }
                 return [histRecord, ...prev];
-              });
-            }
-
-            if (isReceivedFromColleague) {
-              const boxRes = recordLeadOutcomeInSmartBox(lead, {
-                finalStatus: 'refused',
-                historyType: 'Отказ',
-                attemptCount: finalAttempts,
-                notes: finalNotes,
-              });
-              const senderLabel =
-                lead.sharedFromName && lead.sharedFromName.trim()
-                  ? lead.sharedFromName.trim()
-                  : 'коллеги';
-              const isAllDone = boxRes.isMultiBatch && boxRes.pendingCount === 0;
-              dispatchSharePushToast({
-                kind: 'share_result_ready',
-                phone: isAllDone
-                  ? `Бокс готов (${boxRes.totalCount} из ${boxRes.totalCount})`
-                  : lead.phone,
-                badgeText: boxRes.isMultiBatch
-                  ? `Отказ • ${boxRes.completedCount}/${boxRes.totalCount}`
-                  : 'Отказ',
-                title: `От ${senderLabel}`,
-                subtitle: boxRes.isMultiBatch
-                  ? isAllDone
-                    ? `Все ${boxRes.totalCount} шт. обработаны — отправьте ссылку`
-                    : `В работе ещё ${boxRes.pendingCount} шт. • можно скопировать сейчас`
-                  : `От ${senderLabel}`,
-                receiptToken: boxRes.token,
-                actionLabel: boxRes.isMultiBatch
-                  ? `Скопировать результат (${boxRes.completedCount}/${boxRes.totalCount})`
-                  : 'Скопировать результат',
               });
             }
           }
@@ -1406,39 +1625,6 @@ function MainAppWorkspace() {
                 return [histRecord, ...prev];
               });
             }
-
-            if (isReceivedFromColleague) {
-              const boxRes = recordLeadOutcomeInSmartBox(lead, {
-                finalStatus: 'unreachable',
-                historyType: unreachableType,
-                attemptCount: finalAttempts,
-                notes: finalNotes,
-              });
-              const senderLabel =
-                lead.sharedFromName && lead.sharedFromName.trim()
-                  ? lead.sharedFromName.trim()
-                  : 'коллеги';
-              const isAllDone = boxRes.isMultiBatch && boxRes.pendingCount === 0;
-              dispatchSharePushToast({
-                kind: 'share_result_ready',
-                phone: isAllDone
-                  ? `Бокс готов (${boxRes.totalCount} из ${boxRes.totalCount})`
-                  : lead.phone,
-                badgeText: boxRes.isMultiBatch
-                  ? `Недозвон 3/3 • ${boxRes.completedCount}/${boxRes.totalCount}`
-                  : 'Недозвон 3/3',
-                title: `От ${senderLabel}`,
-                subtitle: boxRes.isMultiBatch
-                  ? isAllDone
-                    ? `Все ${boxRes.totalCount} шт. обработаны — отправьте ссылку`
-                    : `В работе ещё ${boxRes.pendingCount} шт. • можно скопировать сейчас`
-                  : `От ${senderLabel}`,
-                receiptToken: boxRes.token,
-                actionLabel: boxRes.isMultiBatch
-                  ? `Скопировать результат (${boxRes.completedCount}/${boxRes.totalCount})`
-                  : 'Скопировать результат',
-              });
-            }
           }
         }
 
@@ -1464,6 +1650,93 @@ function MainAppWorkspace() {
         return true;
       })
     );
+
+    // Если карточка принята от коллеги и перешла в финальный статус — фиксируем результат в «Умном боксе»,
+    // показываем уведомление и автоматически отправляем сетевую квитанцию отправителю
+    if (
+      targetLead &&
+      (targetLead.sharedReceivedAt || targetLead.sharedFromName !== undefined) &&
+      (newStatus === 'saved' || newStatus === 'refused' || newStatus === 'unreachable') &&
+      targetLead.status !== newStatus
+    ) {
+      const hasNotes = Boolean(targetLead.notes && targetLead.notes.trim().length > 0);
+      const isAgreed =
+        !targetLead.isAnsweringMachineForced &&
+        Boolean(targetLead.scheduledByAgreedTime || targetLead.status === 'callback' || hasNotes);
+
+      const finalAttempts =
+        options?.attemptCount !== undefined
+          ? options.attemptCount
+          : newStatus === 'unreachable'
+          ? targetLead.maxAttempts || 3
+          : targetLead.attemptCount ?? 0;
+
+      const finalNotes =
+        options?.notes !== undefined
+          ? options.notes
+          : newStatus === 'unreachable'
+          ? targetLead.notes || `Недозвон после 3 перезвонов (3/3 • ${isAgreed ? 'По времени' : 'Авто'})`
+          : targetLead.notes || '';
+
+      const historyType: ShiftHistoryType =
+        newStatus === 'saved'
+          ? isAgreed
+            ? 'По времени'
+            : 'АВТО'
+          : newStatus === 'refused'
+          ? 'Отказ'
+          : isAgreed
+          ? 'Недозвон (По времени)'
+          : 'Недозвон (Авто)';
+
+      const badgeLabel =
+        newStatus === 'saved'
+          ? 'Сохранен'
+          : newStatus === 'refused'
+          ? 'Отказ'
+          : 'Недозвон 3/3';
+
+      const boxRes = recordLeadOutcomeInSmartBox(targetLead, {
+        finalStatus: newStatus,
+        historyType,
+        attemptCount: finalAttempts,
+        notes: finalNotes,
+      });
+
+      const senderLabel =
+        targetLead.sharedFromName && targetLead.sharedFromName.trim()
+          ? targetLead.sharedFromName.trim()
+          : 'коллеги';
+      const isAllDone = boxRes.isMultiBatch && boxRes.pendingCount === 0;
+
+      dispatchSharePushToast({
+        kind: 'share_result_ready',
+        phone: isAllDone
+          ? `Бокс готов (${boxRes.totalCount} из ${boxRes.totalCount})`
+          : targetLead.phone,
+        badgeText: boxRes.isMultiBatch
+          ? `${badgeLabel} • ${boxRes.completedCount}/${boxRes.totalCount}`
+          : badgeLabel,
+        title: `От ${senderLabel}`,
+        subtitle: boxRes.isMultiBatch
+          ? isAllDone
+            ? `Все ${boxRes.totalCount} шт. обработаны — отправьте ссылку`
+            : `В работе ещё ${boxRes.pendingCount} шт. • можно скопировать сейчас`
+          : `От ${senderLabel}`,
+        receiptToken: boxRes.token,
+        actionLabel: boxRes.isMultiBatch
+          ? `Скопировать результат (${boxRes.completedCount}/${boxRes.totalCount})`
+          : 'Скопировать результат',
+      });
+
+      if (targetLead.sharedFromOperatorId || targetLead.sharedFromName) {
+        void sendLeadReceiptToNetworkFolder(
+          boxRes.payload,
+          targetLead.sharedFromOperatorId || '',
+          targetLead.sharedFromName
+        );
+      }
+    }
   };
 
   // Удаление незавершенной карточки (отпечатывается в «Статистика смен» с пометкой корзины и типом По времени / АВТО)
@@ -1567,6 +1840,13 @@ function MainAppWorkspace() {
             ? `Скопировать результат (${boxRes.completedCount}/${boxRes.totalCount})`
             : 'Скопировать возврат',
         });
+        if (targetLead.sharedFromOperatorId || targetLead.sharedFromName) {
+          void sendLeadReceiptToNetworkFolder(
+            boxRes.payload,
+            targetLead.sharedFromOperatorId || '',
+            targetLead.sharedFromName
+          );
+        }
       }
     }
     notifiedLeadIdsRef.current.delete(id);
@@ -1584,6 +1864,14 @@ function MainAppWorkspace() {
       notes: targetLead.notes || '',
     });
     void writeMtsTokenToClipboard(boxRes.token);
+
+    if (targetLead.sharedFromOperatorId || targetLead.sharedFromName) {
+      void sendLeadReceiptToNetworkFolder(
+        boxRes.payload,
+        targetLead.sharedFromOperatorId || '',
+        targetLead.sharedFromName
+      );
+    }
 
     notifiedLeadIdsRef.current.delete(leadId);
     setLeads((prev) => prev.filter((l) => l.id !== leadId));
@@ -1689,9 +1977,13 @@ function MainAppWorkspace() {
     return () => document.removeEventListener('copy', handleGlobalCopy);
   }, []);
 
-  // Пометка карточек как «Отправлен коллеге» при копировании ссылки передачи:
+  // Пометка карточек как «Отправлен коллеге» при копировании ссылки или отправке по сети:
   // записываем в «Статистика смен» со значком ↗ и убираем из активной очереди после анимации сдвига вправо
-  const handleMarkLeadsSharedOut = (leadIds: string[]) => {
+  const handleMarkLeadsSharedOut = (
+    leadIds: string[],
+    _senderName?: string,
+    recipientName?: string
+  ) => {
     const now = Date.now();
     const nowD = new Date(now);
     const todayDateStr = `${String(nowD.getDate()).padStart(2, '0')}.${String(nowD.getMonth() + 1).padStart(2, '0')}.${nowD.getFullYear()}`;
@@ -1760,6 +2052,7 @@ function MainAppWorkspace() {
             updatedList[existingIdx] = {
               ...updatedList[existingIdx],
               shareDirection: 'sent',
+              sharedPeerName: recipientName || updatedList[existingIdx].sharedPeerName,
               sharePendingColleague: true,
               sharedOriginalLeadId: origLeadId,
               sharedLeadSnapshot: snapshot,
@@ -1778,6 +2071,7 @@ function MainAppWorkspace() {
               type: isAgreed ? 'По времени' : 'АВТО',
               attemptCount: target.attemptCount ?? 0,
               shareDirection: 'sent',
+              sharedPeerName: recipientName || undefined,
               link: target.uniqueLink || '',
               city: target.city || target.regionName || '',
               notes: target.notes || '',
@@ -1849,7 +2143,8 @@ function MainAppWorkspace() {
 
     setIsStandbyMode(false);
     dispatchSharePushToast({
-      kind: 'share_imported',
+      kind: 'lead_returned',
+      leadId: restoredLead.id,
       phone: restoredLead.phone,
       badgeText: 'Возвращён',
       title: 'Возвращён в вашу очередь',
@@ -1864,47 +2159,48 @@ function MainAppWorkspace() {
     const todayDateStr = `${String(nowD.getDate()).padStart(2, '0')}.${String(nowD.getMonth() + 1).padStart(2, '0')}.${nowD.getFullYear()}`;
     const registeredBatchId = registerIncomingShareBatch(pkg);
 
+    const unpackedLeads: ClientLead[] = [];
+    const elapsedMs = pkg.sentAt ? Math.max(0, now - pkg.sentAt) : 0;
+    for (let i = 0; i < pkg.leads.length; i++) {
+      const item = pkg.leads[i];
+      const rawRemMs = (item.remSec !== undefined ? item.remSec : (item.durMin || 30) * 60) * 1000;
+      const liveTargetTime = item.tgtMs
+        ? item.tgtMs
+        : now + Math.max(0, rawRemMs - elapsedMs);
+      const effectiveStatus: CallStatus = item.st || (item.agr ? 'callback' : 'answering_machine');
+
+      const newLead: ClientLead = {
+        id: `shared_${now}_${i}_${Math.random().toString(36).substring(2, 7)}`,
+        uniqueLink: item.lnk || '',
+        phone: item.ph || formatPhoneNumber(item.rph),
+        rawPhone: item.rph,
+        city: item.ct || '',
+        regionName: item.rg || item.ct || '',
+        timezoneUtc: item.utc ?? 3,
+        timezoneMsk: item.msk ?? 0,
+        status: effectiveStatus,
+        attemptCount: item.att ?? 0,
+        maxAttempts: item.max || 3,
+        targetCallbackTime: liveTargetTime,
+        timerDurationMinutes: item.durMin || 30,
+        lastCallTime: pkg.sentAt || now,
+        scheduledByAgreedTime: Boolean(item.agr),
+        isAnsweringMachineForced: Boolean(item.autoF),
+        notes: item.nt || '',
+        sharedFromName: pkg.sender || '',
+        sharedFromOperatorId: pkg.senderOperatorId || undefined,
+        sharedReceivedAt: now,
+        sharedOriginalLeadId: item.oid,
+        sharedOriginalDate: item.odt || todayDateStr,
+        sharedBatchId: registeredBatchId,
+        sharedBatchTotal: pkg.leads.length,
+        createdAt: now + (pkg.leads.length - i),
+        updatedAt: now,
+      };
+      unpackedLeads.push(newLead);
+    }
+
     setLeads((prev) => {
-      const unpackedLeads: ClientLead[] = [];
-      const elapsedMs = pkg.sentAt ? Math.max(0, now - pkg.sentAt) : 0;
-      for (let i = 0; i < pkg.leads.length; i++) {
-        const item = pkg.leads[i];
-        const rawRemMs = (item.remSec !== undefined ? item.remSec : (item.durMin || 30) * 60) * 1000;
-        const liveTargetTime = item.tgtMs
-          ? item.tgtMs
-          : now + Math.max(0, rawRemMs - elapsedMs);
-        const effectiveStatus: CallStatus = item.st || (item.agr ? 'callback' : 'answering_machine');
-
-        const newLead: ClientLead = {
-          id: `shared_${now}_${i}_${Math.random().toString(36).substring(2, 7)}`,
-          uniqueLink: item.lnk || '',
-          phone: item.ph || formatPhoneNumber(item.rph),
-          rawPhone: item.rph,
-          city: item.ct || '',
-          regionName: item.rg || item.ct || '',
-          timezoneUtc: item.utc ?? 3,
-          timezoneMsk: item.msk ?? 0,
-          status: effectiveStatus,
-          attemptCount: item.att ?? 0,
-          maxAttempts: item.max || 3,
-          targetCallbackTime: liveTargetTime,
-          timerDurationMinutes: item.durMin || 30,
-          lastCallTime: pkg.sentAt || now,
-          scheduledByAgreedTime: Boolean(item.agr),
-          isAnsweringMachineForced: Boolean(item.autoF),
-          notes: item.nt || '',
-          sharedFromName: pkg.sender || '',
-          sharedReceivedAt: now,
-          sharedOriginalLeadId: item.oid,
-          sharedOriginalDate: item.odt || todayDateStr,
-          sharedBatchId: registeredBatchId,
-          sharedBatchTotal: pkg.leads.length,
-          createdAt: now + (pkg.leads.length - i),
-          updatedAt: now,
-        };
-        unpackedLeads.push(newLead);
-      }
-
       const incomingRawPhones = new Set(unpackedLeads.map((u) => u.rawPhone));
       const remainingPrev = prev.filter((p) => !incomingRawPhones.has(p.rawPhone));
       return [...unpackedLeads, ...remainingPrev];
@@ -1914,7 +2210,8 @@ function MainAppWorkspace() {
     setIsStandbyMode(false);
     const fromText = pkg.sender && pkg.sender.trim() ? `От ${pkg.sender.trim()}` : 'Добавлено в очередь';
     dispatchSharePushToast({
-      kind: 'share_imported',
+      kind: 'lead_shared',
+      leadId: unpackedLeads[0]?.id,
       phone: pkg.leads.length === 1 ? pkg.leads[0].ph : `Контактов: ${pkg.leads.length} шт.`,
       badgeText: 'Принято',
       title: fromText,
@@ -2240,6 +2537,9 @@ function MainAppWorkspace() {
     }
   };
 
+  applyIncomingSharePackageRef.current = applyIncomingSharePackage;
+  applyIncomingSavedReceiptRef.current = applyIncomingSavedReceipt;
+
   // Обработчик вставки кода в поле «Ссылка» или ввода секретного номера в Карте клиента
   const handleSpecialPayloadPasteInForm = (rawText: string): boolean => {
     const strictPhone = cleanToStrictMtsPhone(rawText);
@@ -2411,9 +2711,9 @@ function MainAppWorkspace() {
     notifiedLeadIdsRef.current.clear();
   };
 
-  // Ежедневная автоочистка карточек KPI и незавершенной очереди после 00:00 (если включена в настройках)
+  // Ежедневная автоочистка карточек KPI и незавершенной очереди после 00:00 (для операторов включена всегда)
   useEffect(() => {
-    if (settings.autoClearShiftAtMidnight === false) return;
+    if (isSupervisorReader && settings.autoClearShiftAtMidnight === false) return;
     const LAST_SHIFT_DATE_KEY = 'mts_retention_last_shift_date_v1';
     const currentDayKey = clock.currentDateStr; // ДД.ММ.ГГГГ по часам ПК
     if (!currentDayKey) return;
@@ -2431,7 +2731,7 @@ function MainAppWorkspace() {
     } catch {
       // ignore storage errors
     }
-  }, [clock.currentDateStr, settings.autoClearShiftAtMidnight]);
+  }, [clock.currentDateStr, settings.autoClearShiftAtMidnight, isSupervisorReader]);
 
   // Изменение счетчика «Без смены ТП»
   const handleAdjustSavedWithoutTpChange = (delta: number) => {
@@ -2693,9 +2993,95 @@ function MainAppWorkspace() {
     });
   };
 
-  // Удаление строки из «Статистика смен» (крестик в конце столбика заметок)
+  // Удаление строки из таблицы статистики (доступно ТОЛЬКО руководителям РГ / ВС после подтверждения)
   const handleDeleteShiftHistoryRecord = (id: string) => {
-    setShiftHistory((prev) => prev.filter((r) => r.id !== id));
+    const cfg = loadUrmSyncConfig();
+    if (!isSupervisorReader && !cfg.isSupervisorReader) {
+      return;
+    }
+
+    const targetRec = shiftHistory.find(
+      (r) => r.id === id || (id.includes('__') && id.endsWith(`__${r.id}`))
+    );
+    if (!targetRec) return;
+
+    const nextHistory = shiftHistory.filter((r) => r.id !== targetRec.id);
+    setShiftHistory(nextHistory);
+    saveShiftHistoryToStorage(nextHistory);
+
+    const nextArchives = recalculateMonthlyArchivesFromRecords(nextHistory);
+    saveLocalMonthlyArchives(nextArchives);
+
+    const moscowTodayIso = getMoscowDateIso();
+    const moscowMonthKey = moscowTodayIso.slice(0, 7);
+    const recIso = recordDateToMoscowIso(targetRec) || moscowTodayIso;
+    const recMonthKey = recIso.slice(0, 7);
+    const shiftStartIso = getMoscowDateIso(stats.shiftStartTime);
+
+    const isCountableOutcome =
+      !targetRec.deletedByOperator &&
+      targetRec.type !== 'Удален' &&
+      targetRec.shareDirection !== 'received';
+
+    let nextStatsSnapshot = stats;
+
+    // Если запись относится к закрытому прошлому месяцу — текущие показатели нового месяца не затрагиваются
+    if (
+      recMonthKey === moscowMonthKey &&
+      isCountableOutcome &&
+      (recIso === moscowTodayIso || recIso >= shiftStartIso)
+    ) {
+      const nextCalls = Math.max(0, stats.totalCallsCount - 1);
+      let nextSaved = stats.savedCount;
+      let nextRefused = stats.refusedCount;
+      let nextUnreachable = stats.unreachableCount || 0;
+      let nextUnreachCb = stats.unreachableCallbackCount || 0;
+      let nextUnreachAuto = stats.unreachableAutoCount || 0;
+
+      if (
+        targetRec.type === 'MNP' ||
+        targetRec.type === 'По времени' ||
+        (targetRec.type as string) === 'По просьбе' ||
+        targetRec.type === 'АВТО'
+      ) {
+        nextSaved = Math.max(0, nextSaved - 1);
+      } else if (targetRec.type === 'Отказ') {
+        nextRefused = Math.max(0, nextRefused - 1);
+      } else if (targetRec.type === 'Недозвон (По времени)') {
+        nextUnreachable = Math.max(0, nextUnreachable - 1);
+        nextUnreachCb = Math.max(0, nextUnreachCb - 1);
+      } else if (targetRec.type === 'Недозвон (Авто)') {
+        nextUnreachable = Math.max(0, nextUnreachable - 1);
+        nextUnreachAuto = Math.max(0, nextUnreachAuto - 1);
+      }
+
+      const nextRate =
+        nextCalls > 0 ? Number(((nextSaved / nextCalls) * 100).toFixed(1)) : 0;
+
+      nextStatsSnapshot = {
+        ...stats,
+        totalCallsCount: nextCalls,
+        savedCount: nextSaved,
+        refusedCount: nextRefused,
+        unreachableCount: nextUnreachable,
+        unreachableCallbackCount: nextUnreachCb,
+        unreachableAutoCount: nextUnreachAuto,
+        conversionRate: nextRate,
+      };
+
+      setStats(nextStatsSnapshot);
+      saveStatsToStorage(nextStatsSnapshot);
+
+      if (targetRec.savedRecordId) {
+        setSavedClients((prev) => prev.filter((s) => s.id !== targetRec.savedRecordId));
+      }
+    }
+
+    if (cfg.enabled) {
+      pushEmployeeStatsToUrmFolder(nextHistory, nextStatsSnapshot, cfg, nextArchives).catch(
+        () => {}
+      );
+    }
   };
 
   // Активные клиенты в очереди (все, кто ожидает звонка)
@@ -2796,7 +3182,7 @@ function MainAppWorkspace() {
 
   // Блокировка прокрутки основной страницы только пока открыта «Статистика смен»
   useEffect(() => {
-    if (isBookWindowOpen && isDevBranchMode) {
+    if (isBookWindowOpen) {
       document.body.style.overflow = 'hidden';
       document.documentElement.style.overflow = 'hidden';
     } else {
@@ -2807,7 +3193,7 @@ function MainAppWorkspace() {
       document.body.style.overflow = '';
       document.documentElement.style.overflow = '';
     };
-  }, [isBookWindowOpen, isDevBranchMode]);
+  }, [isBookWindowOpen]);
 
   return (
     <div className="min-h-screen bg-[#F4F5F7] text-[#1D2023] flex flex-col font-mts-text overflow-x-clip">
@@ -2828,10 +3214,12 @@ function MainAppWorkspace() {
         isStandbyMode={isStandbyMode}
         onToggleStandby={handleToggleStandby}
         isDevMode={isDevBranchMode}
-        isPageFlipped={isDevBranchMode ? isPageFlipped : false}
-        clockGlowCycle={isDevBranchMode ? clockGlowCycle : 0}
-        onTogglePageFlip={isDevBranchMode ? handleTogglePageFlip : undefined}
+        isPageFlipped={effectiveIsPageFlipped}
+        clockGlowCycle={clockGlowCycle}
+        onTogglePageFlip={handleTogglePageFlip}
         activeAccount={supervisorSession}
+        isSupervisorReader={isSupervisorReader}
+        currentRole={currentRole}
         onOpenAccountModal={() => setIsSupervisorModalOpen(true)}
         onLogoutAccount={() => {
           if (supervisorSession) {
@@ -2839,27 +3227,34 @@ function MainAppWorkspace() {
           }
           saveActiveAccountSession(null);
           setSupervisorSession(null);
+          const currentUrmCfg = loadUrmSyncConfig();
+          const nextCfg: UrmSyncConfig = {
+            ...currentUrmCfg,
+            enabled: false,
+            operatorId: '',
+            operatorName: '',
+            groupLeaderName: '',
+            isSupervisorReader: false,
+          };
+          saveUrmSyncConfig(nextCfg);
+          setUrmSyncConfig(nextCfg);
         }}
       />
 
       {/* Компенсатор высоты закрепленной верхней панели (h-18) */}
       <div className="h-18 shrink-0" aria-hidden="true" />
 
-      {/* Основная рабочая область оператора (в Dev-режиме поддерживает 3D-разворот на 180°) */}
-      <div className={`flex-1 flex flex-col relative ${isDevBranchMode ? 'mts-3d-stage overflow-x-clip' : 'bg-[#F4F5F7]'}`}>
+      {/* Основная рабочая область оператора */}
+      <div className="flex-1 flex flex-col relative mts-3d-stage overflow-x-clip">
         <div
-          className={`flex-1 ${
-            isDevBranchMode
-              ? `grid grid-cols-1 mts-3d-rotator ${isPageFlipped ? 'mts-3d-rotator-back' : 'mts-3d-rotator-front'}`
-              : 'flex flex-col'
+          className={`flex-1 grid grid-cols-1 mts-3d-rotator ${
+            effectiveIsPageFlipped ? 'mts-3d-rotator-back' : 'mts-3d-rotator-front'
           }`}
         >
           <div
-            aria-hidden={isDevBranchMode && (isPageFlipped || isBookWindowOpen)}
-            className={`flex-1 flex flex-col bg-[#F4F5F7] ${
-              isDevBranchMode ? 'col-start-1 row-start-1 mts-3d-face-front' : ''
-            } ${
-              isDevBranchMode && (isPageFlipped || isBookWindowOpen)
+            aria-hidden={effectiveIsPageFlipped || isBookWindowOpen}
+            className={`flex-1 flex flex-col bg-[#F4F5F7] col-start-1 row-start-1 mts-3d-face-front ${
+              effectiveIsPageFlipped || isBookWindowOpen
                 ? 'pointer-events-none select-none max-h-[calc(100vh-4.5rem)] overflow-hidden'
                 : ''
             }`}
@@ -3050,19 +3445,20 @@ function MainAppWorkspace() {
             </main>
           </div>
 
-          {isDevBranchMode && (
+          {ENABLE_TM_MODULE && (
             <div
-              aria-hidden={!isPageFlipped}
+              aria-hidden={!effectiveIsPageFlipped}
               className={`col-start-1 row-start-1 bg-[#F4F5F7] mts-3d-face-back flex flex-col ${
-                isPageFlipped
+                effectiveIsPageFlipped
                   ? 'pointer-events-auto select-auto min-h-[calc(100vh-4.5rem)]'
                   : 'pointer-events-none select-none max-h-[calc(100vh-4.5rem)] overflow-hidden'
               }`}
             >
               <TmWorkspaceBackSide
-                isFlippedActive={isPageFlipped}
+                isFlippedActive={effectiveIsPageFlipped}
                 onFlipBackToMnp={handleTogglePageFlip}
                 activeAccount={supervisorSession}
+                isSupervisorReader={isSupervisorReader}
               />
             </div>
           )}
@@ -3081,8 +3477,9 @@ function MainAppWorkspace() {
         onRestoreBackup={handleRestoreBackup}
         onImportLeadsText={handleImportLeadsText}
         onOpenGuide={() => setIsOnboardingOpen(true)}
-        onOpenReleaseBanner={() => setIsPostUpdateBannerOpen(true)}
+        onOpenReleaseBanner={() => setIsOnboardingOpen(true)}
         isDevMode={isDevBranchMode}
+        isSupervisorReader={isSupervisorReader}
       />
 
       {/* Модальное окно журнала обновлений */}
@@ -3091,16 +3488,20 @@ function MainAppWorkspace() {
         onClose={() => setIsChangelogOpen(false)}
       />
 
-      {/* Интерактивное руководство оператора (Гайд при первом запуске) */}
+      {/* Интерактивное руководство оператора (Гайд при первом запуске и презентация v3.0.0) */}
       <OnboardingGuideModal
-        isOpen={(!isDevBranchMode || Boolean(supervisorSession)) && isOnboardingOpen}
+        isOpen={!isSupervisorModalOpen && isOnboardingOpen}
         onClose={() => setIsOnboardingOpen(false)}
       />
 
       {/* Компактное окно со сводкой обновления поверх рабочего пространства */}
       <PostUpdateBanner
-        isOpen={(!isDevBranchMode || Boolean(supervisorSession)) && isPostUpdateBannerOpen}
+        isOpen={!isSupervisorModalOpen && isPostUpdateBannerOpen}
         onDismiss={handleDismissPostUpdateBanner}
+        onOpenShowcase={() => {
+          handleDismissPostUpdateBanner();
+          setIsOnboardingOpen(true);
+        }}
       />
 
       {/* Модальное окно Кальки (2-я капля Жемчужины) */}
@@ -3135,84 +3536,111 @@ function MainAppWorkspace() {
         nativeError={nativeReadyTimerOverlayError}
       />
 
-      {/* Жемчужина с каплями (1-я капля со статистикой скрыта в обычной версии, активна только в Dev-ветке) */}
-      <div className={`fixed inset-0 z-40 pointer-events-none ${isDevBranchMode ? 'mts-3d-stage' : ''}`}>
+      {/* Жемчужина с каплями быстрого доступа */}
+      <div className="fixed inset-0 z-40 pointer-events-none mts-3d-stage">
         <div
-          className={`w-full h-full ${
-            isDevBranchMode
-              ? `mts-3d-rotator mts-3d-face-front ${
-                  isPageFlipped
-                    ? 'mts-3d-rotator-back pointer-events-none'
-                    : 'mts-3d-rotator-front'
-                }`
-              : ''
+          className={`w-full h-full mts-3d-rotator mts-3d-face-front ${
+            effectiveIsPageFlipped
+              ? 'mts-3d-rotator-back pointer-events-none'
+              : 'mts-3d-rotator-front'
           }`}
         >
           <EdgeQuickDock
-            showBookIcon={isDevBranchMode}
-            onOpenBook={isDevBranchMode ? () => setIsBookWindowOpen((prev) => !prev) : undefined}
+            showBookIcon={true}
+            onOpenBook={() => setIsBookWindowOpen((prev) => !prev)}
             onOpenKalka={() => setIsKalkaWindowOpen((prev) => !prev)}
             onOpenReadyTimer={() => setIsReadyTimerWindowOpen((prev) => !prev)}
-            onOpenCompetitors={
-              isDevBranchMode ? () => setIsCompetitorsPanelOpen((prev) => !prev) : undefined
-            }
+            onOpenCompetitors={() => setIsCompetitorsPanelOpen((prev) => !prev)}
             animationMode={settings.pearlAnimationMode || 'auto'}
           />
         </div>
       </div>
 
-      {/* Экспериментальные модули Dev-ветки (Регистрация/Вход и Статистика смен — раскрываются только по секретному коду 79293664010) */}
-      {isDevBranchMode && (
-        <>
-          <SupervisorAccessModal
-            isOpen={!supervisorSession || isSupervisorModalOpen}
-            requireAuth={!supervisorSession}
-            onClose={() => setIsSupervisorModalOpen(false)}
-            activeSession={supervisorSession}
-            onSecretDevCode={toggleDevBranchMode}
-            onLoginSuccess={(acc) => {
-              setSupervisorSession(acc);
-              setSettings(loadSettingsFromStorage());
-              try {
-                setIsSavedTableExpanded(localStorage.getItem('mts_saved_table_expanded') === 'true');
-                setIsDevBranchMode(localStorage.getItem('mts_urm_dev_branch_mode') === 'true');
-              } catch {
-                // ignore
-              }
-            }}
-            onLogout={() => {
-              if (supervisorSession) {
-                savePersonalSettingsSnapshotForUser(supervisorSession.login);
-              }
-              saveActiveAccountSession(null);
-              setSupervisorSession(null);
-            }}
-          />
+      {/* Кнопка быстрого возврата наверх (левее Жемчужины, не перекрывает её) */}
+      <button
+        type="button"
+        onClick={() => window.scrollTo({ top: 0, behavior: 'smooth' })}
+        aria-label="Наверх"
+        title="Наверх"
+        className={`fixed right-28 bottom-5 z-40 w-11 h-11 rounded-full bg-white border border-[#EBECEF] shadow-lg text-[#1D2023] hover:bg-[#F5F6F8] flex items-center justify-center transition-all duration-200 cursor-pointer ${
+          showScrollTop && !effectiveIsPageFlipped && !isBookWindowOpen
+            ? 'opacity-100 translate-y-0 pointer-events-auto'
+            : 'opacity-0 translate-y-3 pointer-events-none'
+        }`}
+      >
+        <ArrowUp className="w-5 h-5" />
+      </button>
 
-          <BookWorkspaceModal
-            isOpen={isBookWindowOpen}
-            onClose={() => setIsBookWindowOpen(false)}
-            records={shiftHistory}
-            stats={stats}
-            onDeleteRecord={handleDeleteShiftHistoryRecord}
-            onReturnSharedLeadToQueue={handleReturnSentLeadToOwnQueue}
-          />
+      {/* Основные рабочие окна: Профиль (Вход / Регистрация), Статистика группы и Условия конкурентов */}
+      <SupervisorAccessModal
+        isOpen={isSupervisorModalOpen}
+        requireAuth={false}
+        onClose={() => setIsSupervisorModalOpen(false)}
+        activeSession={supervisorSession}
+        isSupervisorReader={isSupervisorReader}
+        onSecretDevCode={toggleDevBranchMode}
+        onLoginSuccess={(acc) => {
+          const nextRole = resolveAccountRole(acc);
+          const nextSup = isSupervisorRole(nextRole);
+          setSupervisorSession({
+            ...acc,
+            role: nextRole,
+            isSupervisorReader: nextSup,
+          });
+          setUrmSyncConfig(loadUrmSyncConfig());
+          setSettings(loadSettingsFromStorage());
+          try {
+            setIsSavedTableExpanded(localStorage.getItem('mts_saved_table_expanded') === 'true');
+            setIsDevBranchMode(localStorage.getItem('mts_urm_dev_branch_mode') === 'true');
+          } catch {
+            // ignore
+          }
+        }}
+        onLogout={() => {
+          if (supervisorSession) {
+            savePersonalSettingsSnapshotForUser(supervisorSession.login);
+          }
+          saveActiveAccountSession(null);
+          setSupervisorSession(null);
+          const currentUrmCfg = loadUrmSyncConfig();
+          const nextCfg: UrmSyncConfig = {
+            ...currentUrmCfg,
+            enabled: false,
+            operatorId: '',
+            operatorName: '',
+            groupLeaderName: '',
+            isSupervisorReader: false,
+          };
+          saveUrmSyncConfig(nextCfg);
+          setUrmSyncConfig(nextCfg);
+        }}
+      />
 
-          <MnpCompetitorsSidePanel
-            isOpen={isCompetitorsPanelOpen && !isPageFlipped}
-            onClose={() => {
-              setIsCompetitorsDetached(false);
-              setIsCompetitorsPanelOpen(false);
-            }}
-            side={competitorsUi.side}
-            onToggleSide={handleToggleCompetitorsPanelSide}
-            isCollapsed={competitorsUi.isCollapsed}
-            onToggleCollapsed={handleToggleCompetitorsCollapsed}
-            isDetached={isCompetitorsDetached}
-            onChangeDetached={setIsCompetitorsDetached}
-          />
-        </>
-      )}
+      <BookWorkspaceModal
+        isOpen={isBookWindowOpen}
+        onClose={() => setIsBookWindowOpen(false)}
+        records={shiftHistory}
+        stats={stats}
+        isSupervisorReader={isSupervisorReader}
+        currentRole={currentRole}
+        onDeleteRecord={handleDeleteShiftHistoryRecord}
+        onReturnSharedLeadToQueue={handleReturnSentLeadToOwnQueue}
+      />
+
+      <MnpCompetitorsSidePanel
+        isOpen={isCompetitorsPanelOpen && !effectiveIsPageFlipped}
+        onClose={() => {
+          setIsCompetitorsDetached(false);
+          setIsCompetitorsPanelOpen(false);
+        }}
+        side={competitorsUi.side}
+        onToggleSide={handleToggleCompetitorsPanelSide}
+        isCollapsed={competitorsUi.isCollapsed}
+        onToggleCollapsed={handleToggleCompetitorsCollapsed}
+        isDetached={isCompetitorsDetached}
+        onChangeDetached={setIsCompetitorsDetached}
+        isSupervisorReader={isSupervisorReader}
+      />
 
       {/* Всплывающие Push-уведомления поверх экрана */}
       <NotificationToastContainer

@@ -10,16 +10,27 @@ import {
   User,
   LogIn,
   LogOut,
-  Download,
   Bell,
   Trash2,
   X,
+  Shield,
 } from 'lucide-react';
 import { TimerSettings } from '../types';
+import { ENABLE_TM_MODULE } from '../config/featureFlags';
 import { SupervisorAccount } from './SupervisorAccessModal';
-import { downloadAsarFile } from '../utils/updateManager';
+import {
+  OrgAccountRecord,
+  UrmUserRole,
+  formatPersonFullName,
+  getProfileSupervisorCaption,
+  getRoleDisplayLabel,
+  loadOrgAccountsFromStorage,
+  resolveAccountRole,
+  isSupervisorRole,
+} from '../utils/urmStatSync';
 import {
   NotificationHistoryEntry,
+  getNotificationCategoryMeta,
   loadNotificationHistory,
   markAllNotificationsAsRead,
   clearNotificationHistory,
@@ -43,6 +54,8 @@ interface HeaderProps {
   clockGlowCycle?: number;
   onTogglePageFlip?: () => void;
   activeAccount?: SupervisorAccount | null;
+  isSupervisorReader?: boolean;
+  currentRole?: UrmUserRole;
   onOpenAccountModal?: () => void;
   onLogoutAccount?: () => void;
 }
@@ -58,14 +71,17 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenGuide,
   isStandbyMode = false,
   onToggleStandby,
-  isDevMode = false,
+  isDevMode: _isDevMode = false,
+  isPageFlipped = false,
   clockGlowCycle = 0,
   onTogglePageFlip,
   activeAccount = null,
+  isSupervisorReader: isSupervisorReaderProp,
+  currentRole: currentRoleProp,
   onOpenAccountModal,
   onLogoutAccount,
 }) => {
-  // Состояние режима MNP ⇄ TM (Телемаркетинг) и фаз анимации логотипа (доступно только в Dev-режиме)
+  // Состояние режима MNP ⇄ TM (Телемаркетинг) и фаз анимации логотипа
   const [activeBrandMode, setActiveBrandMode] = useState<'mnp' | 'tm'>('mnp');
   const [isRampageActive, setIsRampageActive] = useState(false);
   const [showTmRush, setShowTmRush] = useState(false);
@@ -74,10 +90,13 @@ export const Header: React.FC<HeaderProps> = ({
   // Выпадающее меню «Аккаунт» и панель «Уведомления»
   const [isAccountMenuOpen, setIsAccountMenuOpen] = useState(false);
   const [isNotificationsOpen, setIsNotificationsOpen] = useState(false);
+  const [notificationFilter, setNotificationFilter] = useState<'all' | 'calls' | 'network'>('all');
   const [notificationsHistory, setNotificationsHistory] = useState<NotificationHistoryEntry[]>(() =>
     loadNotificationHistory()
   );
-  const [isDownloadingUpdate, setIsDownloadingUpdate] = useState(false);
+  const [orgAccounts, setOrgAccounts] = useState<OrgAccountRecord[]>(() =>
+    loadOrgAccountsFromStorage()
+  );
   const accountMenuRef = useRef<HTMLDivElement | null>(null);
   const notificationsMenuRef = useRef<HTMLDivElement | null>(null);
 
@@ -85,11 +104,20 @@ export const Header: React.FC<HeaderProps> = ({
     const syncHistory = () => {
       setNotificationsHistory(loadNotificationHistory());
     };
+    const syncOrgAccounts = () => {
+      setOrgAccounts(loadOrgAccountsFromStorage());
+    };
     window.addEventListener('mts-notification-history-updated', syncHistory);
+    window.addEventListener('mts-org-config-updated', syncOrgAccounts);
+    window.addEventListener('mts-urm-sync-config-changed', syncOrgAccounts);
     window.addEventListener('storage', syncHistory);
+    window.addEventListener('storage', syncOrgAccounts);
     return () => {
       window.removeEventListener('mts-notification-history-updated', syncHistory);
+      window.removeEventListener('mts-org-config-updated', syncOrgAccounts);
+      window.removeEventListener('mts-urm-sync-config-changed', syncOrgAccounts);
       window.removeEventListener('storage', syncHistory);
+      window.removeEventListener('storage', syncOrgAccounts);
     };
   }, []);
 
@@ -129,15 +157,22 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   useEffect(() => {
-    if (!isDevMode) {
-      setActiveBrandMode('mnp');
-      setIsRampageActive(false);
-      setShowTmRush(false);
-      setIsResurrecting(false);
+    if (!ENABLE_TM_MODULE) {
+      if (activeBrandMode !== 'mnp') {
+        setActiveBrandMode('mnp');
+      }
+      return;
     }
-  }, [isDevMode]);
+    if (isRampageActive || isResurrecting) return;
+    if (isPageFlipped && activeBrandMode === 'mnp') {
+      triggerMnpToTmAnimation();
+    } else if (!isPageFlipped && activeBrandMode === 'tm') {
+      triggerTmToMnpAnimation();
+    }
+  }, [isPageFlipped]);
 
   const triggerMnpToTmAnimation = () => {
+    if (!ENABLE_TM_MODULE) return;
     if (isRampageActive || isResurrecting) return;
     setIsRampageActive(true);
     setShowTmRush(false);
@@ -157,6 +192,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   const triggerTmToMnpAnimation = () => {
+    if (!ENABLE_TM_MODULE) return;
     if (isRampageActive || isResurrecting) return;
     setIsResurrecting(true);
     setShowTmRush(false);
@@ -171,19 +207,23 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   const handleToggleBrandMode = () => {
-    if (!isDevMode || isRampageActive || isResurrecting) return;
-    if (activeBrandMode === 'mnp') {
+    if (!ENABLE_TM_MODULE) return;
+    if (isRampageActive || isResurrecting) return;
+    onTogglePageFlip?.();
+    if (!isPageFlipped && activeBrandMode === 'mnp') {
       triggerMnpToTmAnimation();
-    } else {
+    } else if (isPageFlipped || activeBrandMode === 'tm') {
       triggerTmToMnpAnimation();
+    } else {
+      triggerMnpToTmAnimation();
     }
   };
 
   const handleClockFlipClick = () => {
-    if (!isDevMode) return;
+    if (!ENABLE_TM_MODULE) return;
     onTogglePageFlip?.();
     if (!isRampageActive && !isResurrecting) {
-      if (activeBrandMode === 'mnp') {
+      if (!isPageFlipped && activeBrandMode === 'mnp') {
         triggerMnpToTmAnimation();
       } else {
         triggerTmToMnpAnimation();
@@ -194,23 +234,35 @@ export const Header: React.FC<HeaderProps> = ({
   return (
     <header className="bg-white border-b border-[#F1F3F5] fixed top-0 inset-x-0 z-40 shadow-sm transition-all duration-300">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-18 flex items-center justify-between gap-4 relative">
-        {/* Левая часть: Фирменный квадратный логотип МТС и строгое название MNP / ТМ */}
+        {/* Левая часть: Фирменный квадратный логотип МТС и строгое название MNP */}
         <div className="flex items-center gap-3 shrink-0 z-10">
           <div
-            onClick={isDevMode ? handleToggleBrandMode : undefined}
-            role={isDevMode ? 'button' : undefined}
-            tabIndex={isDevMode ? 0 : undefined}
+            onClick={ENABLE_TM_MODULE ? handleToggleBrandMode : undefined}
+            role={ENABLE_TM_MODULE ? 'button' : undefined}
+            tabIndex={ENABLE_TM_MODULE ? 0 : undefined}
+            onKeyDown={
+              ENABLE_TM_MODULE
+                ? (e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      handleToggleBrandMode();
+                    }
+                  }
+                : undefined
+            }
             className={`w-10 h-10 rounded-none bg-[#E30613] p-1.5 grid grid-cols-2 grid-rows-2 text-white select-none shrink-0 shadow-sm relative z-20 ${
-              isDevMode
+              ENABLE_TM_MODULE
                 ? 'cursor-pointer hover:brightness-105 active:scale-95 transition-transform'
                 : ''
-            } ${isDevMode && isRampageActive ? 'animate-mts-cube-pixar pointer-events-none' : ''}`}
+            } ${
+              isRampageActive ? 'animate-mts-cube-pixar pointer-events-none' : ''
+            }`}
             title={
-              isDevMode
+              ENABLE_TM_MODULE
                 ? activeBrandMode === 'mnp'
-                  ? 'МТС: Нажмите для трансформации в Телемаркетинг (ТМ)'
+                  ? 'МТС: Нажмите для перехода в Телемаркетинг'
                   : 'МТС: Нажмите для возврата в MNP'
-                : 'МТС'
+                : 'МТС MNP'
             }
           >
             <span className="text-[10px] font-normal leading-none self-start justify-self-start font-mts-extended">М</span>
@@ -221,8 +273,7 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Текстовая зона логотипа */}
           <div className="relative flex items-center min-w-[78px] h-9 select-none overflow-visible">
-            {isDevMode ? (
-              <>
+            <>
                 {/* Небесный золотой луч и искры при ангельском возвращении MNP */}
                 {isResurrecting && (
                   <div
@@ -368,22 +419,14 @@ export const Header: React.FC<HeaderProps> = ({
                     </span>
                   </div>
                 )}
-              </>
-            ) : (
-              <span
-                className="text-xl sm:text-2xl font-black text-[#1D2023] tracking-wide uppercase font-mts-extended"
-                title="Группа сохранения клиентов МТС (MNP)"
-              >
-                MNP
-              </span>
-            )}
+            </>
           </div>
         </div>
 
-        {/* Центр: Часы ПК и МСК без серого фона (чистые цифры на белой шапке, по клику — переворот на 180°) */}
+        {/* Центр: Часы ПК и МСК без серого фона */}
         <div className="hidden md:flex absolute left-1/2 -translate-x-1/2 items-center justify-center pointer-events-none z-10">
           <div className="relative flex items-center justify-center pointer-events-auto">
-            {isDevMode && (
+            {ENABLE_TM_MODULE && (
               <div
                 key={clockGlowCycle}
                 className={`absolute -inset-1.5 rounded-3xl pointer-events-none transition-opacity duration-300 ${
@@ -392,12 +435,12 @@ export const Header: React.FC<HeaderProps> = ({
               />
             )}
 
-            {isDevMode ? (
+            {ENABLE_TM_MODULE ? (
               <button
                 type="button"
                 onClick={handleClockFlipClick}
                 className="relative z-10 bg-transparent px-4 py-1.5 rounded-2xl flex items-center gap-3.5 text-xs active:scale-[0.985] transition-transform cursor-pointer select-none group"
-                title="Перевернуть рабочую область на 180° (MNP ⇄ ТМ)"
+                title="Перевернуть рабочую область (MNP ⇄ ТМ)"
               >
                 <div className="text-center min-w-[90px]">
                   <div className="font-bold text-[#1D2023] text-sm tabular-nums tracking-wide font-mts-compact">
@@ -465,12 +508,12 @@ export const Header: React.FC<HeaderProps> = ({
             </button>
           )}
 
-          {/* 2. Кнопка руководства оператора (гайд) */}
+          {/* 2. Кнопка руководства эксперта (гайд) */}
           {onOpenGuide && (
             <button
               type="button"
               onClick={onOpenGuide}
-              title="Руководство оператора"
+              title="Руководство эксперта"
               className="w-10 h-10 rounded-2xl bg-[#F4F5F7] hover:bg-red-50 hover:text-[#E30613] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer"
             >
               <BookOpen className="w-5 h-5" />
@@ -536,21 +579,118 @@ export const Header: React.FC<HeaderProps> = ({
                   </div>
                 </div>
 
-                <div className="mt-2 max-h-[380px] overflow-y-auto space-y-1.5 pr-0.5">
-                  {notificationsHistory.length === 0 ? (
-                    <div className="py-10 px-4 text-center">
-                      <div className="text-[13px] font-medium text-[#8C949E]">
-                        Пока нет уведомлений о действиях
-                      </div>
-                    </div>
-                  ) : (
-                    notificationsHistory.map((entry) => {
+                {/* Компактные фильтры категорий */}
+                <div className="mt-2 p-1 bg-[#F4F5F7] rounded-xl grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'all', label: 'Все' },
+                      { id: 'calls', label: 'Звонки' },
+                      { id: 'network', label: 'Сеть и КПЭ' },
+                    ] as const
+                  ).map((tab) => {
+                    const active = notificationFilter === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setNotificationFilter(tab.id)}
+                        className={`h-7 rounded-lg text-[11px] font-bold transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-white text-[#1D2023] shadow-2xs'
+                            : 'text-[#626C77] hover:text-[#1D2023]'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-2 max-h-[360px] overflow-y-auto space-y-1.5 pr-0.5">
+                  {(() => {
+                    const isStrictCallEntry = (entry: NotificationHistoryEntry): boolean => {
+                      const cat = getNotificationCategoryMeta({
+                        kind: entry.kind,
+                        badgeText: entry.badgeText,
+                        phone: entry.phone,
+                      }).category;
+                      if (cat !== 'call') return false;
+                      const badgeUpper = (entry.badgeText || '').trim().toUpperCase();
+                      return (
+                        entry.kind === 'call_reminder' ||
+                        badgeUpper === 'ЗВОНОК' ||
+                        badgeUpper.startsWith('ПОПЫТКА')
+                      );
+                    };
+
+                    const filteredEntries = notificationsHistory.filter((entry) => {
+                      if (notificationFilter === 'all') return true;
+                      const strictCall = isStrictCallEntry(entry);
+                      return notificationFilter === 'calls' ? strictCall : !strictCall;
+                    });
+
+                    if (filteredEntries.length === 0) {
+                      return (
+                        <div className="py-10 px-4 text-center">
+                          <div className="text-[13px] font-medium text-[#8C949E]">
+                            Пока нет уведомлений
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const isPhoneNumberLike = (val?: string) => {
+                      const v = (val || '').trim();
+                      if (!v) return false;
+                      return /^(?:\+?7|8)[\s(-]*\d{3}/.test(v);
+                    };
+
+                    return filteredEntries.map((entry) => {
                       const timeFormatted = new Date(entry.timestamp).toLocaleTimeString('ru-RU', {
                         hour: '2-digit',
                         minute: '2-digit',
                       });
-                      const isCallReminder = entry.kind === 'call_reminder';
-                      const isSuccess = entry.kind === 'share_receipt_credited';
+                      const catMeta = getNotificationCategoryMeta({
+                        kind: entry.kind,
+                        badgeText: entry.badgeText,
+                        phone: entry.phone,
+                      });
+                      const rawPhone = (entry.phone || '').trim();
+                      const rawTitle = (entry.title || '').trim();
+                      const rawSub = (entry.subtitle || '').trim();
+
+                      const phoneIsNumber = isPhoneNumberLike(rawPhone);
+                      const isCallReminder = catMeta.category === 'call';
+
+                      let mainTitle = rawTitle || rawPhone;
+                      let sourceLabel = '';
+                      let subLine = '';
+
+                      if (phoneIsNumber || isCallReminder) {
+                        mainTitle = rawPhone || rawTitle;
+                        const candidateSub =
+                          rawSub && rawSub.toLowerCase() !== mainTitle.toLowerCase()
+                            ? rawSub
+                            : rawTitle && rawTitle.toLowerCase() !== mainTitle.toLowerCase()
+                            ? rawTitle
+                            : '';
+                        subLine =
+                          candidateSub ||
+                          (isCallReminder ? 'Требуется исходящий вызов' : '');
+                      } else {
+                        mainTitle = rawTitle || rawPhone;
+                        sourceLabel =
+                          rawPhone && rawPhone.toLowerCase() !== mainTitle.toLowerCase()
+                            ? rawPhone
+                            : '';
+                        if (
+                          rawSub &&
+                          rawSub.toLowerCase() !== mainTitle.toLowerCase() &&
+                          rawSub.toLowerCase() !== sourceLabel.toLowerCase()
+                        ) {
+                          subLine = rawSub;
+                        }
+                      }
 
                       return (
                         <div
@@ -559,40 +699,33 @@ export const Header: React.FC<HeaderProps> = ({
                         >
                           <div className="flex items-center justify-between gap-2 mb-1">
                             <span
-                              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider ${
-                                isCallReminder
-                                  ? 'bg-[#FCE8EA] text-[#E30613]'
-                                  : isSuccess
-                                  ? 'bg-[#E6F6EC] text-[#118D57]'
-                                  : 'bg-[#EBECEF] text-[#1D2023]'
-                              }`}
+                              className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider shrink-0 ${catMeta.badgeClass}`}
                             >
-                              {entry.badgeText || (isCallReminder ? 'Звонок' : 'Событие')}
+                              {entry.badgeText || catMeta.defaultBadge}
                             </span>
-                            <span className="text-[11px] font-medium text-[#8C949E] tabular-nums shrink-0">
-                              {timeFormatted}
+                            <span className="text-[11px] font-medium text-[#8C949E] tabular-nums truncate">
+                              {sourceLabel ? `${sourceLabel} · ${timeFormatted}` : timeFormatted}
                             </span>
                           </div>
-                          <div className="text-[13px] font-bold text-[#1D2023] leading-snug">
-                            {entry.phone || entry.title}
+                          <div className="text-[13px] font-bold text-[#1D2023] leading-snug break-words tabular-nums">
+                            {mainTitle}
                           </div>
-                          {(entry.subtitle || (entry.phone && entry.title && entry.phone !== entry.title)) && (
-                            <div className="mt-0.5 text-[12px] text-[#626C77] leading-snug">
-                              {entry.subtitle || entry.title}
+                          {subLine && (
+                            <div className="mt-0.5 text-[12px] text-[#626C77] leading-snug line-clamp-2">
+                              {subLine}
                             </div>
                           )}
                         </div>
                       );
-                    })
-                  )}
+                    });
+                  })()}
                 </div>
               </div>
             )}
           </div>
 
-          {isDevMode ? (
-            /* 4 (Dev-ветка). Кнопка «Аккаунт» (значок человека) с выпадающим меню: Вход/Регистрация, Уведомления, Звук и Настройки */
-            <div ref={accountMenuRef} className="relative">
+          {/* 4. Кнопка «Аккаунт» с выпадающим меню: Вход/Регистрация, Уведомления, Звук, Настройки и обновление */}
+          <div ref={accountMenuRef} className="relative">
               <button
                 type="button"
                 onClick={() => {
@@ -618,33 +751,114 @@ export const Header: React.FC<HeaderProps> = ({
               </button>
 
               {isAccountMenuOpen && (
-                <div className="absolute right-0 top-12 z-50 w-68 bg-white rounded-3xl border border-[#EBECEF] shadow-xl p-2 animate-in fade-in zoom-in-95 duration-150 font-mts-compact">
+                <div className="absolute right-0 top-12 z-50 w-[300px] bg-white rounded-3xl border border-[#EBECEF] shadow-xl p-2 animate-in fade-in zoom-in-95 duration-150 font-mts-compact">
                   {/* 1. Блок Входа / Регистрации или активного профиля */}
                   {activeAccount ? (
-                    <div className="p-3 mb-1.5 rounded-2xl bg-[#F8F9FB] border border-[#EBECEF] flex items-center justify-between gap-2.5">
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-bold text-[#1D2023] truncate">
-                          {activeAccount.fullName || activeAccount.login}
-                        </div>
-                        <div className="text-[11px] text-[#626C77] truncate">
-                          Логин: {activeAccount.login}
-                          {activeAccount.groupLeaderName
-                            ? ` • РГ: ${activeAccount.groupLeaderName}`
-                            : ''}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsAccountMenuOpen(false);
-                          onLogoutAccount?.();
-                        }}
-                        title="Выйти из аккаунта"
-                        className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#EBECEF] text-[#626C77] hover:text-[#1D2023] border border-[#EBECEF] text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0"
-                      >
-                        <LogOut className="w-3 h-3" />
-                        <span>Выйти</span>
-                      </button>
+                    <div className="mb-1.5 space-y-1.5">
+                      {(() => {
+                        const matchedOrgAccount = orgAccounts.find(
+                          (a) =>
+                            a.login.trim().toLowerCase() ===
+                            activeAccount.login.trim().toLowerCase()
+                        );
+                        const effectiveAccount = matchedOrgAccount
+                          ? { ...activeAccount, ...matchedOrgAccount }
+                          : activeAccount;
+                        const resolvedRole = matchedOrgAccount
+                          ? resolveAccountRole(matchedOrgAccount)
+                          : currentRoleProp || resolveAccountRole(activeAccount);
+                        const effectiveSupervisor =
+                          matchedOrgAccount
+                            ? isSupervisorRole(resolvedRole)
+                            : isSupervisorReaderProp ?? isSupervisorRole(resolvedRole);
+                        const formattedDisplayName =
+                          formatPersonFullName(effectiveAccount.fullName) ||
+                          effectiveAccount.login;
+                        const profileCaption = getProfileSupervisorCaption(
+                          {
+                            ...effectiveAccount,
+                            role: resolvedRole,
+                          },
+                          orgAccounts
+                        );
+                        return (
+                          <>
+                            <div className="p-3 rounded-2xl bg-[#F8F9FB] border border-[#EBECEF] flex items-start justify-between gap-2.5">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[13px] font-bold text-[#1D2023] leading-snug break-words">
+                                    {formattedDisplayName}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold shrink-0 ${
+                                      effectiveSupervisor
+                                        ? 'bg-[#1D2023] text-white'
+                                        : 'bg-[#EBECEF] text-[#1D2023]'
+                                    }`}
+                                  >
+                                    {getRoleDisplayLabel(resolvedRole)}
+                                  </span>
+                                </div>
+                                <div className="text-[11px] text-[#626C77] mt-1 break-all">
+                                  Логин:{' '}
+                                  <span className="font-semibold text-[#1D2023]">
+                                    {activeAccount.login}
+                                  </span>
+                                </div>
+                                {profileCaption && (
+                                  <div className="text-[11px] text-[#626C77] mt-0.5 leading-snug break-words">
+                                    {profileCaption.label}:{' '}
+                                    <span
+                                      className={
+                                        profileCaption.isAssigned
+                                          ? 'font-semibold text-[#1D2023]'
+                                          : 'font-medium text-[#8C95A0]'
+                                      }
+                                    >
+                                      {profileCaption.value}
+                                    </span>
+                                  </div>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsAccountMenuOpen(false);
+                                  onLogoutAccount?.();
+                                }}
+                                title="Выйти из аккаунта"
+                                className="px-2.5 py-1.5 rounded-xl bg-white hover:bg-[#EBECEF] text-[#626C77] hover:text-[#1D2023] border border-[#EBECEF] text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer shrink-0"
+                              >
+                                <LogOut className="w-3 h-3" />
+                                <span>Выйти</span>
+                              </button>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsAccountMenuOpen(false);
+                                onOpenAccountModal?.();
+                              }}
+                              className="w-full px-3.5 py-2 rounded-2xl hover:bg-[#F2F3F7] flex items-center gap-3 text-left transition-colors cursor-pointer"
+                            >
+                              <div className="w-8 h-8 rounded-xl bg-[#F4F5F7] text-[#1D2023] flex items-center justify-center shrink-0">
+                                <Shield className="w-4 h-4" />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="text-[13px] font-bold text-[#1D2023]">
+                                  {effectiveSupervisor ? 'Профиль и роли' : 'Профиль и доступ'}
+                                </div>
+                                <div className="text-[11px] text-[#626C77]">
+                                  {effectiveSupervisor
+                                    ? 'Сотрудники, роли и подгруппы'
+                                    : 'Данные профиля и подгруппа'}
+                                </div>
+                              </div>
+                            </button>
+                          </>
+                        );
+                      })()}
                     </div>
                   ) : (
                     <button
@@ -670,29 +884,6 @@ export const Header: React.FC<HeaderProps> = ({
                       </div>
                     </button>
                   )}
-
-                  {/* 1.5. Пункт «Уведомления» */}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsAccountMenuOpen(false);
-                      setIsNotificationsOpen(true);
-                      markAllNotificationsAsRead();
-                    }}
-                    className="w-full px-3.5 py-2.5 rounded-2xl hover:bg-[#F5F6F8] flex items-center justify-between gap-3 text-left transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-3">
-                      <span className="w-8 h-8 rounded-xl bg-[#F4F5F7] text-[#1D2023] flex items-center justify-center shrink-0 relative">
-                        <Bell className="w-4 h-4" />
-                        {hasUnreadNotifications && (
-                          <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-[#E30613]" />
-                        )}
-                      </span>
-                      <span className="text-[13px] font-semibold text-[#1D2023]">
-                        Уведомления
-                      </span>
-                    </div>
-                  </button>
 
                   {/* 2. Звук уведомлений */}
                   <button
@@ -745,71 +936,9 @@ export const Header: React.FC<HeaderProps> = ({
                       Настройки
                     </span>
                   </button>
-
-                  {/* 4. Быстрое скачивание пакета обновления update.asar (2.1 МБ) */}
-                  <div className="mt-1 pt-1 border-t border-[#F1F3F5]">
-                    <button
-                      type="button"
-                      disabled={isDownloadingUpdate}
-                      onClick={async () => {
-                        setIsDownloadingUpdate(true);
-                        try {
-                          await downloadAsarFile('update.asar');
-                          setIsAccountMenuOpen(false);
-                        } catch (err) {
-                          console.error('Ошибка скачивания update.asar:', err);
-                        } finally {
-                          setIsDownloadingUpdate(false);
-                        }
-                      }}
-                      className="w-full px-3.5 py-2.5 rounded-2xl hover:bg-[#F5F6F8] flex items-center justify-between gap-3 text-left transition-colors cursor-pointer disabled:opacity-60"
-                    >
-                      <div className="flex items-center gap-3">
-                        <span className="w-8 h-8 rounded-xl bg-[#F4F5F7] text-[#1D2023] flex items-center justify-center shrink-0">
-                          <Download className="w-4 h-4" />
-                        </span>
-                        <div>
-                          <div className="text-[13px] font-semibold text-[#1D2023]">
-                            {isDownloadingUpdate ? 'Загрузка (2.1 МБ)...' : 'Скачать update.asar'}
-                          </div>
-                          <div className="text-[10px] text-[#626C77]">
-                            Полный пакет обновления (2.1 МБ)
-                          </div>
-                        </div>
-                      </div>
-                    </button>
-                  </div>
                 </div>
               )}
-            </div>
-          ) : (
-            /* Основная релизная ветка: прямые кнопки Звука и Настроек (без входа и регистрации) */
-            <>
-              <button
-                type="button"
-                onClick={onToggleSound}
-                title={settings.soundEnabled ? 'Звук уведомлений включен' : 'Звук уведомлений выключен'}
-                aria-label="Звук"
-                className="w-10 h-10 rounded-2xl bg-[#F4F5F7] hover:bg-gray-200 text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer"
-              >
-                {settings.soundEnabled ? (
-                  <Volume2 className="w-5 h-5 text-[#1D2023]" />
-                ) : (
-                  <VolumeX className="w-5 h-5 text-[#626C77]" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenSettings}
-                title="Настройки"
-                aria-label="Настройки"
-                className="w-10 h-10 rounded-2xl bg-[#F4F5F7] hover:bg-gray-200 text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <Settings className="w-5 h-5 text-[#1D2023]" />
-              </button>
-            </>
-          )}
+          </div>
         </div>
       </div>
     </header>

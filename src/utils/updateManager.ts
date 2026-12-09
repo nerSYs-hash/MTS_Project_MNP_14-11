@@ -1,24 +1,10 @@
 /**
- * Менеджер пакетов обновлений для рабочего места оператора МТС
- * Формирует и скачивает бинарные архивы Electron ASAR (update.asar / app.asar)
- * для обновления настольного приложения рядом с .exe.
- *
- * ══════════════════════════════════════════════════════════════════════════════
- * 📜 РЕГЛАМЕНТ И ПРАВИЛА ВЕРСИОНИРОВАНИЯ СИСТЕМЫ (SemVer: X.Y.Z)
- * ══════════════════════════════════════════════════════════════════════════════
- * 1. ТРЕТЬЯ ЦИФРА (Z — Patch, e.g. 2.7.0 -> 2.7.1):
- *    МЕЛКИЕ ОБНОВЛЕНИЯ: исправления багов, точечные доработки UI/UX, анимации,
- *    стили кнопок, правка текстов, мелкие косметические улучшения.
- *
- * 2. ВТОРАЯ ЦИФРА (Y — Minor, e.g. 2.7.x -> 2.8.0):
- *    КРУПНЫЕ ОБНОВЛЕНИЯ: появление новых разделов, новых функциональных блоков,
- *    существенное расширение возможностей (учёт номеров, новые модули очередей).
- *
- * 3. ПЕРВАЯ ЦИФРА (X — Major, e.g. 2.x.x -> 3.0.0):
- *    ГЛОБАЛЬНЫЕ ОБНОВЛЕНИЯ: фундаментальная смена архитектуры, глобальный
- *    редизайн всей дизайн-системы, переход на новую технологическую платформу.
- * ══════════════════════════════════════════════════════════════════════════════
+ * Менеджер пакетов обновлений для рабочего места МТС
+ * Загружает и публикует бинарный архив Electron ASAR (update.asar)
+ * для портативного приложения MTC_MNP.exe.
  */
+
+import { publishUpdatePackageToNetworkFolder } from './urmStatSync';
 
 export const MTS_VERSIONING_RULES = {
   patch: 'Мелкое обновление (3-я цифра, e.g. 2.7.1): точечные фиксы, стили, анимации, мелкие правки UI',
@@ -55,44 +41,44 @@ export interface MtsUpdatePackage {
   checksum?: string;
 }
 
-export const CURRENT_APP_VERSION = '2.9.0';
-export const CURRENT_RELEASE_DATE = '18 ноября 2026';
+export const CURRENT_APP_VERSION = '3.0.0';
+export const CURRENT_RELEASE_DATE = '9 декабря 2026';
 
 export const CURRENT_UPDATE_PACKAGE: MtsUpdatePackage = {
   format: 'mts-urm-asar-package',
   formatVersion: 1,
   appId: 'mts-mnp-urm',
   version: CURRENT_APP_VERSION,
-  releaseDate: '2026-11-18',
+  releaseDate: '2026-12-09',
   releaseDateFormatted: CURRENT_RELEASE_DATE,
-  title: 'Пакет обновлений v2.9.0 (2.9.0.asar) — Жемчужина, Калька и Таймер Ready',
+  title: 'Обновление v3.0.0 BETA — Единая сеть и роли',
   description:
-    'Обновление рабочего места (v2.9.0): интерактивная Жемчужина с каплями быстрого доступа у края экрана, модуль «Калька» во второй капле для вынесения прозрачных функциональных областей поверх внешних рабочих программ (Звонки, Сохранение, Таймер), компактный прямоугольный «Таймер Ready» в третьей капле с форматом ЧЧ:ММ:СС, избранным временем и автоматическим сворачиванием до 3 элементов во время работы, а также настройка полного отключения анимации Жемчужины.',
+    'Релиз v3.0.0 BETA: единая сеть и трёхуровневые роли (Эксперт → ВС → РГ), обмен карточками клиентов и условиями конкурентов по локальной сети УРМ, статистика группы с антифродом после 00:00 МСК, база конкурентов, умная «Капля» и выносные окна «Калька» и «Таймер Ready» поверх всех программ.',
   changes: [
     {
       type: 'feature',
-      title: 'Интерактивная Жемчужина с каплями быстрого доступа',
-      desc: 'Плавающая и закрепляемая у края экрана Жемчужина с 4 каплями для мгновенного вызова рабочих инструментов поверх интерфейса.',
+      title: 'Профиль и единые роли (Эксперт → ВС → РГ)',
+      desc: 'Автовход по учётной записи Windows и единая иерархия доступа в сетевом реестре УРМ.',
     },
     {
       type: 'feature',
-      title: 'Модуль «Калька» во второй капле Жемчужины',
-      desc: 'Настройка количества прозрачных областей и привязка каждой кальки к сигналу в программу: «Звонки», «Сохранение» или «Таймер» (пауза и продолжение отсчёта).',
-    },
-    {
-      type: 'feature',
-      title: 'Прямоугольный «Таймер Ready» в третьей капле',
-      desc: 'Пересчёт часов, минут и секунд в формат ЧЧ:ММ:СС, сохранение времени в избранное и максимальное сворачивание в работе до 3 элементов (время и две кнопки).',
+      title: 'Обмен карточками и конкурентами по локальной сети',
+      desc: 'Быстрая отправка контактов и условий тарифов коллегам с Избранным и мгновенным push-уведомлением.',
     },
     {
       type: 'update',
-      title: 'Управление полной анимацией Жемчужины в настройках',
-      desc: 'В настройки приложения (разделы «Интерфейс» и «Анимации») добавлен переключатель полного отключения анимации Жемчужины и её капель.',
+      title: 'Статистика группы и антифрод в 00:00 МСК',
+      desc: 'Сводные таблицы День, Месяц и Норма с едиными порогами конверсии и автоматическим маскированием после 00:00 МСК.',
+    },
+    {
+      type: 'feature',
+      title: 'Умная «Капля», «Калька» и «Таймер Ready» поверх окон',
+      desc: 'Компактный док у края экрана, прозрачные зоны «Кальки» и автономный таймер готовности Always on Top.',
     },
     {
       type: 'system',
-      title: 'Бинарный архив обновления 2.9.0.asar / update.asar',
-      desc: 'Установка на рабочий стол выполняется через бинарный архив (update.asar / 2.9.0.asar). Все карточки, настройки и таймеры сохраняются.',
+      title: 'Бинарный пакет обновления update.asar',
+      desc: 'Установка на рабочие места УРМ выполняется автоматически из сетевой папки или рядом с MTC_MNP.exe.',
     },
   ],
   clientPatch: {
@@ -100,7 +86,7 @@ export const CURRENT_UPDATE_PACKAGE: MtsUpdatePackage = {
     targetVersion: CURRENT_APP_VERSION,
     changelogCount: 64,
   },
-  checksum: 'sha256-mts-urm-2.9.0-asar-verified',
+  checksum: 'sha256-mts-urm-3.0.0-asar-verified',
 };
 
 /**
@@ -117,12 +103,11 @@ export function getInstalledAppVersion(): string {
 }
 
 /**
- * Скачивание настоящего бинарного архива update.asar / app.asar (2.1 МБ)
- * ВАЖНО: Не отключает Service Worker платформы AI Studio и никогда не генерирует пустой 128 КБ фоллбэк.
+ * Загрузка валидного бинарного архива update.asar в память
  */
-export async function downloadAsarFile(
+export async function fetchUpdateAsarBuffer(
   targetName: 'update.asar' | 'app.asar' | '2.9.0.asar' = 'update.asar'
-): Promise<number> {
+): Promise<ArrayBuffer> {
   const isLocalFileProtocol =
     typeof window !== 'undefined' && window.location.protocol === 'file:';
 
@@ -175,10 +160,26 @@ export async function downloadAsarFile(
   }
 
   if (!validBuffer) {
+    if (isLocalFileProtocol) {
+      throw new Error(
+        'Для обновления на УРМ скопируйте файл update.asar в папку updates сетевой папки или рядом с MTC_MNP.exe'
+      );
+    }
     throw new Error(
       `Не удалось скачать ${targetName}${lastErrorText ? ` (${lastErrorText})` : ''}. Попробуйте скачать через веб-версию в браузере.`
     );
   }
+
+  return validBuffer;
+}
+
+/**
+ * Скачивание бинарного архива update.asar для обновления настольного приложения MTC_MNP.exe
+ */
+export async function downloadAsarFile(
+  targetName: 'update.asar' | 'app.asar' | '2.9.0.asar' = 'update.asar'
+): Promise<number> {
+  const validBuffer = await fetchUpdateAsarBuffer(targetName);
 
   const blob = new Blob([validBuffer], { type: 'application/octet-stream' });
   const blobUrl = URL.createObjectURL(blob);
@@ -198,4 +199,36 @@ export async function downloadAsarFile(
   return validBuffer.byteLength;
 }
 
+/**
+ * Публикация update.asar и version.json в сетевую папку УРМ (<сетевая_папка>/updates/)
+ */
+export async function publishUpdateAsarToNetworkFolder(folderPath?: string): Promise<{
+  targetPath?: string;
+  version?: string;
+  sizeBytes?: number;
+}> {
+  let buffer: ArrayBuffer | null = null;
+  try {
+    buffer = await fetchUpdateAsarBuffer('update.asar');
+  } catch {
+    // В закрытом контуре УРМ (file://) Electron возьмёт локальный update.asar или ресурсы рядом с .exe
+    buffer = null;
+  }
 
+  const res = await publishUpdatePackageToNetworkFolder({
+    buffer,
+    version: CURRENT_APP_VERSION,
+    buildTime: Date.now(),
+    folderPath,
+  });
+
+  if (!res.ok) {
+    throw new Error(res.error || 'Не удалось выложить update.asar в сетевую папку');
+  }
+
+  return {
+    targetPath: res.targetPath,
+    version: res.version || CURRENT_APP_VERSION,
+    sizeBytes: res.sizeBytes,
+  };
+}

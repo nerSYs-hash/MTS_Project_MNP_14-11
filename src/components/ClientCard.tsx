@@ -929,51 +929,12 @@ export const ClientCard: React.FC<ClientCardProps> = ({
           )}
         </div>
 
-        {/* Правая группа наверху: ТОЛЬКО главная кнопка «Сохранен» */}
-        <div className="flex items-center gap-2 ml-auto">
+        {/* Правая группа наверху: Перезвон (0/3) и главная кнопка «Сохранен» */}
+        <div className="flex items-center gap-2 ml-auto shrink-0">
           <button
             type="button"
-            onClick={() => onUpdateStatus(lead.id, 'saved')}
-            className="h-8 px-4 rounded-full bg-[#00B956] hover:bg-[#00A34B] active:scale-[0.98] text-white text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm"
-          >
-            <Check className="w-3.5 h-3.5 stroke-[2.5]" />
-            <span>Сохранен</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Инлайн-панель редактирования (внутри неё спрятана корзина удаления) */}
-      {isEditingInfo && renderEditInfoPanel()}
-
-      {/* СТРОКА 2: Слева — Таймер, «📞→», «Звонков (1/3)» и «Отказ» | Справа свободно — Комментарий */}
-      <div className="mt-2.5 pt-2.5 border-t border-[#F1F3F5] flex flex-wrap items-center justify-between gap-3">
-        {/* Левая группа: Таймер + перезвон + Звонков + Отказ */}
-        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
-          {hasActiveTimer && !remainingTime.isExpired && (
-            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-extrabold tabular-nums bg-[#F4F5F7] text-[#1D2023] border border-[#E2E8F0]">
-              <Clock className="w-3.5 h-3.5" />
-              <span>{remainingTime.formatted}</span>
-            </div>
-          )}
-
-          {/* Кнопка настройки времени перезвона (БЕЗ ТЕКСТА) */}
-          <button
-            type="button"
-            onClick={() => setShowSchedulePanel(!showSchedulePanel)}
-            className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
-              showSchedulePanel
-                ? 'bg-blue-100 text-[#0077FF]'
-                : 'bg-[#F4F5F7] hover:bg-blue-50 text-[#626C77] hover:text-[#0077FF]'
-            }`}
-            title="Когда перезвонить ? (настроить точное время)"
-          >
-            <PhoneForwarded className="w-3.5 h-3.5" />
-          </button>
-
-          {/* Кнопка счётчика перезвонов (от 0/3 до 3/3 -> Недозвон) в строгом стиле МТС */}
-          <button
-            type="button"
-            onClick={() => {
+            onClick={(e) => {
+              e.stopPropagation();
               const currentAttempts = lead.attemptCount ?? 0;
               const nextAttempt = currentAttempts + 1;
               if (nextAttempt >= lead.maxAttempts) {
@@ -1009,18 +970,55 @@ export const ClientCard: React.FC<ClientCardProps> = ({
                 });
               }
             }}
-            className="h-7 sm:h-8 px-3.5 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+            className="h-8 px-3 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 tabular-nums whitespace-nowrap"
             title={`Зафиксировать выполненный перезвон (шаг: ${
               parseFlexibleIntervalInput(intervalInputStr) || lead.timerDurationMinutes || 30
             } мин, при 3/3 переходит в Недозвон)`}
           >
             <RotateCw className="w-3.5 h-3.5 text-[#626C77]" />
-            <span>
-              {`Перезвон (${lead.attemptCount ?? 0}/${lead.maxAttempts})`}
-            </span>
+            <span>{`Перезвон (${lead.attemptCount ?? 0}/${lead.maxAttempts})`}</span>
           </button>
 
-          {/* Кнопка «Отказ» рядом со Звонков */}
+          <button
+            type="button"
+            onClick={() => onUpdateStatus(lead.id, 'saved')}
+            className="h-8 px-4 rounded-full bg-[#00B956] hover:bg-[#00A34B] active:scale-[0.98] text-white text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5 shadow-sm whitespace-nowrap"
+          >
+            <Check className="w-3.5 h-3.5 stroke-[2.5]" />
+            <span>Сохранен</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Инлайн-панель редактирования (внутри неё спрятана корзина удаления) */}
+      {isEditingInfo && renderEditInfoPanel()}
+
+      {/* СТРОКА 2: Слева — Таймер, «📞→» и «Отказ» | Справа свободно — Комментарий */}
+      <div className="mt-2.5 pt-2.5 border-t border-[#F1F3F5] flex flex-wrap items-center justify-between gap-3">
+        {/* Левая группа: Таймер + перезвон + Отказ */}
+        <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+          {hasActiveTimer && !remainingTime.isExpired && (
+            <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-extrabold tabular-nums bg-[#F4F5F7] text-[#1D2023] border border-[#E2E8F0]">
+              <Clock className="w-3.5 h-3.5" />
+              <span>{remainingTime.formatted}</span>
+            </div>
+          )}
+
+          {/* Кнопка настройки времени перезвона (БЕЗ ТЕКСТА) */}
+          <button
+            type="button"
+            onClick={() => setShowSchedulePanel(!showSchedulePanel)}
+            className={`w-7 h-7 sm:w-8 sm:h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer ${
+              showSchedulePanel
+                ? 'bg-blue-100 text-[#0077FF]'
+                : 'bg-[#F4F5F7] hover:bg-blue-50 text-[#626C77] hover:text-[#0077FF]'
+            }`}
+            title="Когда перезвонить ? (настроить точное время)"
+          >
+            <PhoneForwarded className="w-3.5 h-3.5" />
+          </button>
+
+          {/* Кнопка «Отказ» */}
           <button
             type="button"
             onClick={() => onUpdateStatus(lead.id, 'refused')}

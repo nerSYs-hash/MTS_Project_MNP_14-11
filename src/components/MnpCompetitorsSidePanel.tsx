@@ -11,6 +11,8 @@ import {
   Trash2,
   GripHorizontal,
   RefreshCw,
+  Share2,
+  Send,
 } from 'lucide-react';
 import {
   CompetitorOperatorItem,
@@ -20,14 +22,25 @@ import {
   getAllImageAssetsMapFromIdb,
   loadCompetitorOperators,
   loadCompetitorsUiState,
+  publishCompetitorsToNetworkFolder,
   removeScreenshotFromCompetitor,
   reorderCompetitorOperators,
   replaceScreenshotInCompetitor,
   saveCompetitorsUiState,
+  sendCompetitorCardToNetworkFolder,
   toggleHideCompetitorOperator,
   togglePinCompetitorOperator,
   updateCompetitorNotes,
 } from '../utils/competitorsStore';
+import { loadUrmSyncConfig } from '../utils/urmStatSync';
+import { loadActiveAccountSession } from './SupervisorAccessModal';
+import { NetworkRecipientPicker } from './NetworkRecipientPicker';
+
+interface CompetitorShareRecipient {
+  id: string;
+  name: string;
+  group: string;
+}
 import {
   DetachedSlotHandle,
   acquireDetachedWidgetSlot,
@@ -45,6 +58,7 @@ export interface MnpCompetitorsSidePanelProps {
   onToggleCollapsed: () => void;
   isDetached: boolean;
   onChangeDetached: (detached: boolean) => void;
+  isSupervisorReader?: boolean;
 }
 
 interface ElectronApiShape {
@@ -70,6 +84,7 @@ interface CompetitorsSurfaceProps {
   mode: 'docked' | 'pip' | 'electron-detached' | 'floating-fallback';
   side: CompetitorsDockSide;
   isCollapsed: boolean;
+  isSupervisorReader?: boolean;
   onToggleSide?: () => void;
   onToggleCollapsed: () => void;
   onDetach?: () => void;
@@ -81,6 +96,7 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
   mode,
   side,
   isCollapsed,
+  isSupervisorReader: isSupervisorReaderProp,
   onToggleSide,
   onToggleCollapsed,
   onDetach,
@@ -97,9 +113,21 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
   const [imagesMap, setImagesMap] = useState<Record<string, KbImageAsset>>({});
   const [showHiddenDrawer, setShowHiddenDrawer] = useState(false);
 
-  // Редактирование текста условий
+  // Редактирование текста условий и публикация в общую сеть для ВС/РГ
   const [isEditingNotes, setIsEditingNotes] = useState(false);
   const [notesDraft, setNotesDraft] = useState('');
+  const [isSupervisorState, setIsSupervisorState] = useState<boolean>(
+    () => loadUrmSyncConfig().isSupervisorReader === true
+  );
+  const isSupervisorReader =
+    isSupervisorReaderProp !== undefined ? isSupervisorReaderProp : isSupervisorState;
+  const [isPublishingToNet, setIsPublishingToNet] = useState(false);
+  const [publishFeedback, setPublishFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [isSharePickerOpen, setIsSharePickerOpen] = useState(false);
+  const [selectedRecipient, setSelectedRecipient] = useState<CompetitorShareRecipient | null>(null);
+  const [isSendingCardShare, setIsSendingCardShare] = useState(false);
+  const prevActiveOpIdRef = useRef<string | null>(null);
+  const isEditingNotesRef = useRef<boolean>(false);
 
   // Drag-and-drop файла картинки прямо в блок «Скриншоты»
   const [isDragOverScreenshots, setIsDragOverScreenshots] = useState(false);
@@ -197,8 +225,14 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
     reloadData();
     const handleSync = () => {
       reloadData();
+      setIsSupervisorState(loadUrmSyncConfig().isSupervisorReader === true);
+    };
+    const handleUrmCfgSync = () => {
+      setIsSupervisorState(loadUrmSyncConfig().isSupervisorReader === true);
     };
     window.addEventListener('mts-competitors-updated', handleSync);
+    window.addEventListener('mts-urm-sync-config-changed', handleUrmCfgSync);
+    window.addEventListener('mts-org-config-updated', handleUrmCfgSync);
     window.addEventListener('storage', handleSync);
 
     const api = getElectronApi();
@@ -212,10 +246,18 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
 
     return () => {
       window.removeEventListener('mts-competitors-updated', handleSync);
+      window.removeEventListener('mts-urm-sync-config-changed', handleUrmCfgSync);
+      window.removeEventListener('mts-org-config-updated', handleUrmCfgSync);
       window.removeEventListener('storage', handleSync);
       if (unsub) unsub();
     };
   }, [reloadData]);
+
+  useEffect(() => {
+    if (!isSupervisorReader && selectedRecipient?.id === 'all') {
+      setSelectedRecipient(null);
+    }
+  }, [isSupervisorReader, selectedRecipient]);
 
   const visibleOperators = operators.filter((op) => !op.hidden);
   const hiddenOperators = operators.filter((op) => op.hidden);
@@ -233,8 +275,21 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
   const activeOpId = activeOperator?.id ?? null;
 
   useEffect(() => {
-    setIsEditingNotes(false);
-    setNotesDraft(activeOperator?.notesText || '');
+    isEditingNotesRef.current = isEditingNotes;
+  }, [isEditingNotes]);
+
+  useEffect(() => {
+    const opChanged = prevActiveOpIdRef.current !== activeOpId;
+    prevActiveOpIdRef.current = activeOpId;
+    if (opChanged) {
+      setIsEditingNotes(false);
+      setIsSharePickerOpen(false);
+      setSelectedRecipient(null);
+      setNotesDraft(activeOperator?.notesText || '');
+      setPublishFeedback(null);
+    } else if (!isEditingNotesRef.current) {
+      setNotesDraft(activeOperator?.notesText || '');
+    }
   }, [activeOpId, activeOperator?.notesText]);
 
   const persistSelection = (nextId: string | null) => {
@@ -265,8 +320,8 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
         const rect = el.getBoundingClientRect();
         let targetW = Math.ceil(rect.width) + 12;
         let targetH = Math.ceil(rect.height) + 12;
-        if (lightboxAsset) {
-          targetW = Math.max(targetW, 640);
+        if (lightboxAsset || isSharePickerOpen) {
+          targetW = Math.max(targetW, 520);
           targetH = Math.max(targetH, 520);
         }
         api.competitorsSendAction({
@@ -288,6 +343,7 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
     isEditingNotes,
     activeOperator?.imageIds.length,
     lightboxAsset,
+    isSharePickerOpen,
     viewportHeight,
   ]);
 
@@ -405,6 +461,123 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
     const updated = updateCompetitorNotes(activeOperator.id, notesDraft);
     setOperators(updated);
     setIsEditingNotes(false);
+  };
+
+  const handlePublishToNetwork = async () => {
+    if (isPublishingToNet) return;
+    const cfg = loadUrmSyncConfig();
+    if (!cfg.isSupervisorReader) {
+      setPublishFeedback({
+        ok: false,
+        text: 'Публиковать в общую сеть могут только ВС и РГ',
+      });
+      return;
+    }
+
+    setIsPublishingToNet(true);
+    setPublishFeedback(null);
+    try {
+      if (isEditingNotes && activeOperator) {
+        const updated = updateCompetitorNotes(activeOperator.id, notesDraft);
+        setOperators(updated);
+        setIsEditingNotes(false);
+      }
+      const session = loadActiveAccountSession();
+      const author =
+        session?.fullName?.trim() ||
+        cfg.operatorName?.trim() ||
+        cfg.groupLeaderName?.trim() ||
+        cfg.operatorId?.trim() ||
+        'Руководитель';
+      const res = await publishCompetitorsToNetworkFolder(author);
+      if (res.ok) {
+        setPublishFeedback({
+          ok: true,
+          text:
+            res.uploadedImages > 0
+              ? 'Условия и скриншоты опубликованы'
+              : 'Условия опубликованы в сеть',
+        });
+      } else {
+        setPublishFeedback({
+          ok: false,
+          text: res.error || 'Не удалось опубликовать в сеть',
+        });
+      }
+    } finally {
+      setIsPublishingToNet(false);
+      window.setTimeout(() => {
+        setPublishFeedback(null);
+      }, 3500);
+    }
+  };
+
+  const handleSendCardToColleague = async () => {
+    if (!activeOperator || !selectedRecipient || isSendingCardShare) return;
+    if (selectedRecipient.id === 'all' && !isSupervisorReader) {
+      setSelectedRecipient(null);
+      setPublishFeedback({
+        ok: false,
+        text: 'Массовая рассылка доступна только руководителям (ВС и РГ)',
+      });
+      return;
+    }
+    setIsSendingCardShare(true);
+    setPublishFeedback(null);
+    try {
+      let operatorToSend = activeOperator;
+      if (isEditingNotes) {
+        const updated = updateCompetitorNotes(activeOperator.id, notesDraft);
+        setOperators(updated);
+        setIsEditingNotes(false);
+        operatorToSend = updated.find((o) => o.id === activeOperator.id) || {
+          ...activeOperator,
+          notesText: notesDraft,
+        };
+      }
+
+      const cfg = loadUrmSyncConfig();
+      const session = loadActiveAccountSession();
+      const senderName =
+        session?.fullName?.trim() ||
+        cfg.operatorName?.trim() ||
+        session?.login?.trim() ||
+        cfg.operatorId?.trim() ||
+        'Сотрудник';
+      const senderOperatorId =
+        session?.login?.trim() || cfg.operatorId?.trim() || '';
+
+      const res = await sendCompetitorCardToNetworkFolder({
+        operator: operatorToSend,
+        senderName,
+        senderOperatorId,
+        targetGroup: selectedRecipient.group,
+        targetOperatorId: selectedRecipient.id,
+        targetOperatorName: selectedRecipient.name,
+      });
+
+      if (res.ok) {
+        setIsSharePickerOpen(false);
+        setSelectedRecipient(null);
+        setPublishFeedback({
+          ok: true,
+          text:
+            selectedRecipient.id === 'all'
+              ? `Карточка отправлена: ${selectedRecipient.name}`
+              : `Отправлено: ${selectedRecipient.name}`,
+        });
+      } else {
+        setPublishFeedback({
+          ok: false,
+          text: res.error || 'Не удалось отправить карточку',
+        });
+      }
+    } finally {
+      setIsSendingCardShare(false);
+      window.setTimeout(() => {
+        setPublishFeedback(null);
+      }, 3500);
+    }
   };
 
   const handleTogglePin = (opId: string, e?: React.MouseEvent) => {
@@ -688,20 +861,34 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
 
     return (
       <div className="bg-white border border-[#EBECEF] rounded-3xl shadow-mts-card flex flex-col overflow-hidden w-[316px] sm:w-[340px] max-h-[78vh]">
-        {/* Шапка карточки выбранного оператора: только название оператора и крестик × */}
+        {/* Шапка карточки выбранного оператора: название, кнопка «Поделиться» и крестик × */}
         <div className="px-4 py-3 border-b border-[#F1F3F5] flex items-center justify-between gap-2 shrink-0">
           <h3 className="text-base font-bold text-[#1D2023] font-mts-extended truncate">
             {op.name}
           </h3>
-          <button
-            type="button"
-            onClick={() => persistSelection(null)}
-            title="Закрыть карточку условий"
-            aria-label="Закрыть карточку"
-            className="w-7 h-7 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer shrink-0"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedRecipient(null);
+                setIsSharePickerOpen(true);
+              }}
+              title="Поделиться условиями с коллегой"
+              className="h-7 px-2.5 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold flex items-center gap-1 transition-colors cursor-pointer"
+            >
+              <Share2 className="w-3 h-3" />
+              <span>Поделиться</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => persistSelection(null)}
+              title="Закрыть карточку условий"
+              aria-label="Закрыть карточку"
+              className="w-7 h-7 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
         </div>
 
         <div className="p-4 space-y-4 overflow-y-auto">
@@ -764,19 +951,43 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
           <div className="space-y-2 pt-3 border-t border-[#F1F3F5]">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-bold text-[#626C77]">Описание условий</span>
-              {!isEditingNotes && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setNotesDraft(op.notesText || '');
-                    setIsEditingNotes(true);
-                  }}
-                  className="h-7 px-3 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold border-0 transition-colors cursor-pointer"
-                >
-                  Изменить
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {isSupervisorReader && (
+                  <button
+                    type="button"
+                    disabled={isPublishingToNet}
+                    onClick={handlePublishToNetwork}
+                    className="text-xs font-bold text-[#0077FF] hover:text-[#0055CC] transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {isPublishingToNet ? 'Отправка...' : 'В сеть'}
+                  </button>
+                )}
+                {!isEditingNotes && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNotesDraft(op.notesText || '');
+                      setIsEditingNotes(true);
+                    }}
+                    className="h-7 px-3 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold border-0 transition-colors cursor-pointer"
+                  >
+                    Изменить
+                  </button>
+                )}
+              </div>
             </div>
+
+            {publishFeedback && (
+              <div
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-semibold ${
+                  publishFeedback.ok
+                    ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    : 'bg-rose-50 text-[#E30613] border border-rose-200'
+                }`}
+              >
+                {publishFeedback.text}
+              </div>
+            )}
 
             {isEditingNotes ? (
               <div className="space-y-2.5">
@@ -1029,6 +1240,70 @@ const CompetitorsSurface: React.FC<CompetitorsSurfaceProps> = ({
           </div>
         </div>
       )}
+      {isSharePickerOpen && activeOperator && (
+        <div
+          onClick={() => {
+            setIsSharePickerOpen(false);
+            setSelectedRecipient(null);
+          }}
+          className="fixed inset-0 z-[140] bg-black/30 backdrop-blur-[2px] flex items-center justify-center p-4 animate-in fade-in duration-150 font-mts-compact"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[420px] bg-white rounded-[28px] border border-[#EBECEF] shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="px-5 pt-4 pb-3.5 border-b border-[#F2F3F7] flex items-center justify-between gap-2">
+              <h3 className="text-base font-black text-[#1D2023] font-mts-extended truncate">
+                Поделиться: {activeOperator.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsSharePickerOpen(false);
+                  setSelectedRecipient(null);
+                }}
+                aria-label="Закрыть окно отправки"
+                className="w-8 h-8 rounded-full bg-[#F2F3F7] hover:bg-[#E5E7EB] text-[#1D2023] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4 stroke-[1.75]" />
+              </button>
+            </div>
+
+            <div className="p-4">
+              <NetworkRecipientPicker
+                sectionKey="competitors"
+                selectedRecipientId={selectedRecipient?.id || ''}
+                selectedGroupFilter={selectedRecipient?.group || 'all'}
+                onSelect={(id, name, group) => setSelectedRecipient({ id, name, group })}
+                allowBroadcastAll={isSupervisorReader}
+                maxHeightClass="max-h-60"
+              />
+            </div>
+
+            <div className="px-5 py-3.5 border-t border-[#F2F3F7] flex items-center gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsSharePickerOpen(false);
+                  setSelectedRecipient(null);
+                }}
+                className="flex-1 h-11 rounded-full bg-[#F5F6F8] hover:bg-[#EAECEF] text-[#1D2023] text-xs font-bold transition-colors cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                disabled={!selectedRecipient || isSendingCardShare}
+                onClick={handleSendCardToColleague}
+                className="flex-1 h-11 rounded-full bg-[#FF0023] hover:bg-[#E30613] disabled:opacity-45 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shadow-sm cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>{isSendingCardShare ? 'Отправка...' : 'Отправить'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 
@@ -1250,6 +1525,7 @@ export const MnpCompetitorsSidePanel: React.FC<MnpCompetitorsSidePanelProps> = (
   onToggleCollapsed,
   isDetached,
   onChangeDetached,
+  isSupervisorReader,
 }) => {
   const [detachedSlot, setDetachedSlot] = useState<DetachedSlotHandle | null>(null);
   const [floatingFallbackActive, setFloatingFallbackActive] = useState(false);
@@ -1320,6 +1596,7 @@ export const MnpCompetitorsSidePanel: React.FC<MnpCompetitorsSidePanelProps> = (
         mode="pip"
         side={side}
         isCollapsed={isCollapsed}
+        isSupervisorReader={isSupervisorReader}
         onToggleCollapsed={onToggleCollapsed}
         onReattach={() => {
           releaseDetachedWidgetSlot('competitors');
@@ -1344,6 +1621,7 @@ export const MnpCompetitorsSidePanel: React.FC<MnpCompetitorsSidePanelProps> = (
         mode="floating-fallback"
         side={side}
         isCollapsed={isCollapsed}
+        isSupervisorReader={isSupervisorReader}
         onToggleCollapsed={onToggleCollapsed}
         onReattach={() => {
           setFloatingFallbackActive(false);
@@ -1364,6 +1642,7 @@ export const MnpCompetitorsSidePanel: React.FC<MnpCompetitorsSidePanelProps> = (
       mode="docked"
       side={side}
       isCollapsed={isCollapsed}
+      isSupervisorReader={isSupervisorReader}
       onToggleSide={onToggleSide}
       onToggleCollapsed={onToggleCollapsed}
       onDetach={() => onChangeDetached(true)}
